@@ -6,6 +6,8 @@ All notable changes to `gabriel-slack` are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-11-30
+
 ### Changed
 - A Web API / EdgeAPI response whose body is not a JSON object (an HTML page, an empty body, a
   redirect) is retried like a 5xx where retries are allowed. Once retries are exhausted the
