@@ -6,6 +6,14 @@ All notable changes to the Python SDK are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- A Web API / EdgeAPI response whose body is not a JSON object (an HTML page, an empty body, a
+  redirect) is retried like a 5xx where retries are allowed. Once retries are exhausted the
+  `SERVER_ERROR` states what came back instead — media type, where a redirect pointed (path only)
+  and body size — and carries `attempts`.
+- `conversations.open` is retried on timeouts and 5xx: it opens the conversation or returns the
+  one that already exists.
+
 ## [0.9.0] - 2026-11-27
 
 ### Changed

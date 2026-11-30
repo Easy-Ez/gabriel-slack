@@ -66,6 +66,8 @@ IDEMPOTENT_WRITES: frozenset[str] = frozenset(
         "subscriptions.thread.mark",
         "subscriptions.thread.add",
         "subscriptions.thread.remove",
+        # Opens the DM / MPDM or returns the one that already exists.
+        "conversations.open",
     }
 )
 
@@ -153,6 +155,38 @@ def _host(url: str) -> str:
     if port is not None and port != _DEFAULT_PORTS.get(parts.scheme.lower()):
         return f"{hostname}:{port}"
     return hostname
+
+
+_MEDIA_TYPE = re.compile(r"[a-z0-9.+-]+/[a-z0-9.+-]+")
+
+
+def _redirect_target(target: str, base: str) -> str:
+    """Path of ``target`` resolved against ``base`` (no query), noting a change of host."""
+    try:
+        resolved = urljoin(base, target)
+        path = urlsplit(resolved).path or "/"
+        same_host = _host(resolved) == _host(base)
+    except ValueError:
+        return "an unparsable location"
+    if len(path) > 60:
+        path = f"{path[:60]}…"
+    return path if same_host else f"{path} on another host"
+
+
+def describe_non_json(resp: httpx.Response, request_url: str) -> str:
+    """What came back instead of a JSON object: media type, where a redirect pointed, body size.
+
+    Never the body (it can be a sign-in page) and never a query string.
+    """
+    media = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+    parts = [media if _MEDIA_TYPE.fullmatch(media) else "no content-type"]
+    if resp.history:
+        parts.append(f"redirected to {_redirect_target(str(resp.url), request_url)}")
+    location = resp.headers.get("location")
+    if 300 <= resp.status_code < 400 and location:
+        parts.append(f"location {_redirect_target(location, request_url)}")
+    parts.append(f"{len(resp.content)} bytes")
+    return ", ".join(parts)
 
 
 def is_slack_host(url: str) -> bool:
@@ -410,12 +444,21 @@ class HttpEngine:
 
             try:
                 body: Any = resp.json()
-            except ValueError as err:
-                raise GabrielError(
-                    "SERVER_ERROR", f"{label}: HTTP {resp.status_code} with a non-JSON body", cause=err
-                ) from err
+            except ValueError:
+                body = None
             if not isinstance(body, dict):
-                raise GabrielError("SERVER_ERROR", f"{label}: HTTP {resp.status_code} with a non-object JSON body")
+                what = describe_non_json(resp, built.url)
+                record("server_error", started, f"HTTP {resp.status_code} non-JSON: {what}")
+                if safe and attempt < self._max_retries:
+                    await sleep(full_jitter_delay(attempt, _RETRY_BASE, _RETRY_CAP), signal)
+                    attempt += 1
+                    continue
+                raise GabrielError(
+                    "SERVER_ERROR",
+                    f"{label}: HTTP {resp.status_code} with a non-JSON body ({what})"
+                    f"{summary() if len(attempts) > 1 else ''}",
+                    attempts=attempts,
+                )
             if body.get("ok") is False:
                 raw_error = body.get("error")
                 slack_error = raw_error if isinstance(raw_error, str) else "unknown_error"

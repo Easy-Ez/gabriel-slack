@@ -16,7 +16,7 @@ import pytest
 
 from gabriel.core.auth import AuthDead, AuthEvent, AuthOptions, AuthRefreshed, WorkspaceSession
 from gabriel.core.core import GabrielCore, ProtocolDriftInfo
-from gabriel.core.http import encode_multipart, is_safe_to_retry
+from gabriel.core.http import describe_non_json, encode_multipart, is_safe_to_retry
 from gabriel.core.types import RequestOpts
 from gabriel.core.ws import FIRST_SEQ_ID, ReconnectingInfo, WsState, WsTimings
 from gabriel.errors import GabrielError, transport_detail
@@ -169,6 +169,80 @@ async def test_lists_every_failed_attempt_once_retries_are_exhausted(slack: Fake
     assert slow.value.code == "NETWORK_TIMEOUT"
     assert str(slow.value).startswith("conversations.replies: request timed out (3 attempts: #1 timeout after 0.")
     assert [a.outcome for a in slow.value.attempts or ()] == ["timeout"] * 3
+
+
+async def test_retries_a_non_json_body_and_says_what_came_back(slack: FakeSlack, make_core: MakeCore) -> None:
+    def html() -> httpx.Response:
+        return httpx.Response(200, text="<html>sign in</html>", headers={"content-type": "text/html; charset=utf-8"})
+
+    slack.on("conversations.history", lambda _f, n: html() if n == 1 else {"ok": True, "messages": []})
+    slack.on(
+        "conversations.replies",
+        lambda _f, _n: httpx.Response(302, headers={"location": "https://test.slack.com/signin?redir=%2Fapi%2Fx"}),
+    )
+    slack.on("chat.delete", lambda _f, _n: html())
+    slack.on(
+        "users.prefs.get", lambda _f, _n: httpx.Response(200, text="null", headers={"content-type": "application/json"})
+    )
+    core = make_core(slack)
+    await core.initialize()
+
+    assert (await core.call_web_api("conversations.history", {}))["ok"] is True
+    assert len(slack.calls_to("conversations.history")) == 2
+
+    with pytest.raises(GabrielError) as redirected:
+        await core.call_web_api("conversations.replies", {})
+    assert redirected.value.code == "SERVER_ERROR"
+    assert re.match(
+        r"conversations\.replies: HTTP 302 with a non-JSON body \(no content-type, location /signin, 0 bytes\) "
+        r"\(3 attempts: #1 server_error HTTP 302 non-JSON: ",
+        str(redirected.value),
+    )
+    assert "redir" not in str(redirected.value)
+
+    with pytest.raises(GabrielError) as once:
+        await core.call_web_api("chat.delete", {"channel": "C0GENERAL01", "ts": "1.1"})
+    assert str(once.value) == "chat.delete: HTTP 200 with a non-JSON body (text/html, 20 bytes)"
+    assert len(slack.calls_to("chat.delete")) == 1
+
+    with pytest.raises(GabrielError) as null:
+        await core.call_web_api("users.prefs.get", {})
+    assert "HTTP 200 with a non-JSON body (application/json, 4 bytes)" in str(null.value)
+
+
+def test_describe_non_json_names_where_a_followed_redirect_landed() -> None:
+    request = httpx.Request("POST", "https://test.slack.com/api/conversations.open?_x_id=1")
+    first = httpx.Response(302, headers={"location": "/signin"}, request=request)
+
+    def landed(url: str) -> httpx.Response:
+        resp = httpx.Response(
+            200, text="<html/>", headers={"content-type": "text/html"}, request=httpx.Request("GET", url)
+        )
+        resp.history = [first]
+        return resp
+
+    base = "https://test.slack.com/api/conversations.open?_x_id=1"
+    assert describe_non_json(landed("https://test.slack.com/signin?redir=%2Fapi"), base) == (
+        "text/html, redirected to /signin, 7 bytes"
+    )
+    assert describe_non_json(landed("https://captive.example/login?token=x"), base) == (
+        "text/html, redirected to /login on another host, 7 bytes"
+    )
+
+
+async def test_retries_conversations_open(slack: FakeSlack, make_core: MakeCore) -> None:
+    async def first_hangs(_f: dict[str, str], n: int) -> Any:
+        if n == 1:
+            await asyncio.Future()
+        return {"ok": True, "channel": {"id": "D0ALICE0001"}}
+
+    slack.on("conversations.open", first_hangs)
+    core = make_core(slack)
+    await core.initialize()
+    res = await core.call_web_api("conversations.open", {"users": "U0ALICE0001"}, RequestOpts(timeout=0.05))
+    assert res["channel"]["id"] == "D0ALICE0001"
+    assert len(slack.calls_to("conversations.open")) == 2
+    assert is_safe_to_retry("conversations.open", {})
 
 
 def test_transport_detail_reports_a_code_never_the_message() -> None:
