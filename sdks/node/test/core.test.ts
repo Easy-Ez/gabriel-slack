@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { GabrielCore } from "../src/core/core.js";
+import { describeNonJson, isSafeToRetry } from "../src/core/http.js";
 import { transportDetail, type GabrielError } from "../src/errors.js";
 import { FIRST_SEQ_ID } from "../src/core/ws.js";
 import { COOKIE, ENDPOINTS, FakeSlack, TEAM, tick, until } from "./harness.js";
@@ -93,6 +94,56 @@ describe("auth + http", () => {
     expect(slow.code).toBe("NETWORK_TIMEOUT");
     expect(slow.message).toMatch(/^conversations\.replies: request timed out \(3 attempts: #1 timeout after 0\.\ds;/);
     expect(slow.attempts?.map((a) => [a.outcome, a.detail])).toEqual([["timeout", undefined], ["timeout", undefined], ["timeout", undefined]]);
+  });
+
+  it("retries a body that is not a JSON object and says what came back instead", async () => {
+    const slack = new FakeSlack();
+    const html = () => new Response("<html>sign in</html>", { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
+    slack.on("conversations.history", (_f, n) => (n === 1 ? html() : { ok: true, messages: [] }));
+    slack.on("conversations.replies", () => new Response(null, { status: 302, headers: { location: "https://test.slack.com/signin?redir=%2Fapi%2Fx" } }));
+    slack.on("chat.delete", () => html());
+    slack.on("users.prefs.get", () => new Response("null", { status: 200, headers: { "content-type": "application/json" } }));
+    const core = makeCore(slack);
+    await core.initialize();
+
+    await expect(core.callWebApi("conversations.history", {})).resolves.toMatchObject({ ok: true });
+    expect(slack.callsTo("conversations.history")).toHaveLength(2);
+
+    const redirected = (await core.callWebApi("conversations.replies", {}).catch((e: unknown) => e)) as GabrielError;
+    expect(redirected.code).toBe("SERVER_ERROR");
+    expect(redirected.message).toMatch(/^conversations\.replies: HTTP 302 with a non-JSON body \(no content-type, location \/signin, 0 bytes\) \(3 attempts: #1 server_error HTTP 302 non-JSON: /);
+    expect(redirected.message).not.toContain("redir");
+
+    const once = (await core.callWebApi("chat.delete", { channel: "C0GENERAL01", ts: "1.1" }).catch((e: unknown) => e)) as GabrielError;
+    expect(once.message).toBe("chat.delete: HTTP 200 with a non-JSON body (text/html, 20 bytes)");
+    expect(slack.callsTo("chat.delete")).toHaveLength(1);
+
+    await expect(core.callWebApi("users.prefs.get", {})).rejects.toMatchObject({ code: "SERVER_ERROR", message: expect.stringMatching(/HTTP 200 with a non-JSON body \(application\/json, 4 bytes\)/) });
+  });
+
+  it("names where a followed redirect landed, path only", () => {
+    const landed = (url: string) => {
+      const resp = new Response("<html/>", { status: 200, headers: { "content-type": "text/html" } });
+      Object.defineProperty(resp, "redirected", { value: true });
+      Object.defineProperty(resp, "url", { value: url });
+      return resp;
+    };
+    expect(describeNonJson(landed("https://test.slack.com/signin?redir=%2Fapi"), "https://test.slack.com/api/conversations.open?_x_id=1", 7)).toBe(
+      "text/html, redirected to /signin, 7 bytes",
+    );
+    expect(describeNonJson(landed("https://captive.example/login?token=x"), "https://test.slack.com/api/conversations.open", 7)).toBe(
+      "text/html, redirected to /login on another host, 7 bytes",
+    );
+  });
+
+  it("retries conversations.open, which only opens or returns a conversation", async () => {
+    const slack = new FakeSlack();
+    slack.on("conversations.open", (_f, n) => (n === 1 ? new Promise(() => {}) : { ok: true, channel: { id: "D0ALICE0001" } }));
+    const core = makeCore(slack);
+    await core.initialize();
+    await expect(core.callWebApi("conversations.open", { users: "U0ALICE0001" }, { timeoutMs: 50 })).resolves.toMatchObject({ channel: { id: "D0ALICE0001" } });
+    expect(slack.callsTo("conversations.open")).toHaveLength(2);
+    expect(isSafeToRetry("conversations.open", {})).toBe(true);
   });
 
   it("reports a transport error code from the cause chain, never its message", () => {

@@ -6,6 +6,18 @@ All notable changes to `gabriel-slack` are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- A Web API / EdgeAPI response whose body is not a JSON object (an HTML page, an empty body, a
+  redirect) is retried like a 5xx where retries are allowed. Once retries are exhausted the
+  `SERVER_ERROR` states what came back instead — media type, where a redirect pointed (path only)
+  and body size, e.g. `conversations.open: HTTP 200 with a non-JSON body (text/html, redirected to
+  /signin, 5120 bytes)` — and carries `attempts`. A JSON `null` or array no longer crashes the
+  call.
+- A body that breaks off while it is read (reset, per-request timeout) is a retryable
+  `NETWORK_TIMEOUT` instead of a non-JSON `SERVER_ERROR`.
+- `conversations.open` is retried on timeouts and 5xx: it opens the conversation or returns the
+  one that already exists.
+
 ## [0.9.0] - 2026-11-27
 
 ### Changed

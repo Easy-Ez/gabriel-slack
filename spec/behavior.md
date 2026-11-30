@@ -47,8 +47,14 @@ sandboxing available by default (§8, §9).
   `token`. Default timeout **10 s**. Batch lookups carry at most **100** IDs.
 * HTTP 429: honor `Retry-After`; the cool-down is shared by every caller of the same method.
 * Retries for timeouts / 5xx are allowed only for read-only methods, `chat.postMessage`
-  with a `client_msg_id`, and overwrite-style writes (`chat.update`, `reactions.*`,
-  `conversations.mark`, `subscriptions.thread.*`). Other writes MUST NOT be retried.
+  with a `client_msg_id`, and overwrite-style or naturally idempotent writes (`chat.update`,
+  `reactions.*`, `conversations.mark`, `subscriptions.thread.*`, `conversations.open`). Other
+  writes MUST NOT be retried.
+* A response whose body is not a JSON object (an HTML page, an empty body, a redirect) is a
+  transient server failure: it is retried under the same rules as a 5xx and, once retries are
+  exhausted, fails with `SERVER_ERROR`. The error states the HTTP status, the media type, the
+  path a redirect pointed to (path only — no query, and only whether the host changed) and the
+  body size; never the body itself.
 * Multipart encoding normalizes line breaks to CRLF; length budgets count `\n` as 2.
 * Session credentials MUST only be sent to `https` Slack hosts.
 

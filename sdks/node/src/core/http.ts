@@ -37,6 +37,8 @@ const IDEMPOTENT_WRITES = new Set([
   "subscriptions.thread.mark",
   "subscriptions.thread.add",
   "subscriptions.thread.remove",
+  // Opens the DM / MPDM or returns the one that already exists.
+  "conversations.open",
 ]);
 
 export function isSafeToRetry(method: string, fields: Record<string, unknown>): boolean {
@@ -72,6 +74,31 @@ function isTrustedHost(url: string, endpoints: Endpoints): boolean {
   const configured = [endpoints.edgeApiBase, endpoints.workspaceApiBase, endpoints.authUrl].filter(Boolean).map((e) => new URL(e!).host);
   if (configured.includes(u.host)) return u.protocol === "https:" || u.hostname === "localhost" || u.hostname === "127.0.0.1";
   return u.protocol === "https:" && SLACK_HOST.test(u.hostname);
+}
+
+/** Path of `target` resolved against `base` (no query), noting a change of host. */
+function redirectTarget(target: string, base: string): string {
+  try {
+    const to = new URL(target, base);
+    const path = to.pathname.length > 60 ? `${to.pathname.slice(0, 60)}…` : to.pathname;
+    return to.host === new URL(base).host ? path : `${path} on another host`;
+  } catch {
+    return "an unparsable location";
+  }
+}
+
+/**
+ * What came back instead of a JSON object: media type, where a redirect pointed, body size.
+ * Never the body (it can be a sign-in page) and never a query string.
+ */
+export function describeNonJson(resp: Response, requestUrl: string, bodyBytes: number): string {
+  const media = (resp.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
+  const parts = [/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(media) ? media : "no content-type"];
+  if (resp.redirected && resp.url) parts.push(`redirected to ${redirectTarget(resp.url, requestUrl)}`);
+  const location = resp.headers.get("location");
+  if (resp.status >= 300 && resp.status < 400 && location) parts.push(`location ${redirectTarget(location, requestUrl)}`);
+  parts.push(`${bodyBytes} bytes`);
+  return parts.join(", ");
 }
 
 function xId(now: number): string {
@@ -239,12 +266,39 @@ export class HttpEngine {
         throw new GabrielError("SERVER_ERROR", `${label}: HTTP ${resp.status}${summary()}`, { attempts });
       }
 
-      let body: Record<string, unknown>;
+      let text: string;
       try {
-        body = (await resp.json()) as Record<string, unknown>;
+        text = await resp.text();
       } catch (err) {
-        throw new GabrielError("SERVER_ERROR", `${label}: HTTP ${resp.status} with a non-JSON body`, { cause: err });
+        // The body stream broke off (abort, timeout, reset) after the headers arrived.
+        if (opts.signal?.aborted) {
+          record("aborted", started);
+          throw cancelledError(opts.signal.reason);
+        }
+        const timedOut = timeoutSignal.aborted;
+        record(timedOut ? "timeout" : "network", started, timedOut ? undefined : transportDetail(err));
+        if (safe && attempt < this.maxRetries) {
+          await sleep(fullJitterDelay(attempt++, 500, 8_000), opts.signal);
+          continue;
+        }
+        throw new GabrielError("NETWORK_TIMEOUT", `${label}: ${timedOut ? "request timed out" : "network error"} while reading the body${summary()}`, { cause: err, attempts });
       }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = undefined;
+      }
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        const what = describeNonJson(resp, url, Buffer.byteLength(text));
+        record("server_error", started, `HTTP ${resp.status} non-JSON: ${what}`);
+        if (safe && attempt < this.maxRetries) {
+          await sleep(fullJitterDelay(attempt++, 500, 8_000), opts.signal);
+          continue;
+        }
+        throw new GabrielError("SERVER_ERROR", `${label}: HTTP ${resp.status} with a non-JSON body (${what})${attempts.length > 1 ? summary() : ""}`, { attempts });
+      }
+      const body = parsed as Record<string, unknown>;
       if (body.ok === false) {
         const slackError = typeof body.error === "string" ? body.error : "unknown_error";
         if (TOKEN_INVALID_ERRORS.has(slackError) && !authReplayed) {
