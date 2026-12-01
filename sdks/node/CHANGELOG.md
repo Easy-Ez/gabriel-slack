@@ -6,6 +6,31 @@ All notable changes to `gabriel-slack` are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `files.uploadMany({ files, channel?, threadTs?, markdown?, attribution?, messageTimeoutMs? })`: up to
+  10 files (`MAX_FILES_PER_MESSAGE`) shared in **one** message, with optional Markdown shown above
+  them, as the Slack client sends a draft with attachments. `markdown` keeps its formatting (a
+  `markdown` block) and gets the attribution line like `chat.send`; text longer than one message
+  fails with `MSG_TOO_LONG` before anything is uploaded. Every file is uploaded before the message
+  is shared, so a failed file shares nothing and the error names it (`file 2 of 3 (b.png): …`).
+  Resolves `{ files, channel?, ts? }`, where `ts` is the share message (from the response or this
+  client's echo, waited for up to `messageTimeoutMs`, default 5000) and works with `chat.update` /
+  `chat.delete`. Scoped views apply the disclosure suffix and refuse attribution overrides.
+  `files.upload` is unchanged.
+  - The approval hook of a scoped view gets action `files.upload` with
+    `{ filenames, channel, threadTs, markdown }` (no `filename`: a hook that checks file names should
+    read `filenames`).
+  - A share into a thread adds the thread to the recovery activity list, as `chat.send` does.
+  - Shares are not queued behind `chat.send` posts to the same channel: await a send before sharing
+    when the order matters.
+
+### Changed
+- Scoped `files.upload`: the approval hook's params also carry `threadTs` and `introMarkdown`.
+- `files.upload` into a thread adds the thread to the recovery activity list (spec §10.1 already
+  said "threads this client wrote in").
+- `FilesApi`'s third constructor argument is now a hooks object; a bare function is still accepted
+  and taken as the client_msg_id callback it was before.
+
 ## [0.9.1] - 2026-11-30
 
 ### Changed

@@ -207,7 +207,7 @@ reaching other handlers. Handlers for one channel run one at a time in arrival o
 | :--- | :--- |
 | `client.chat` | `send(channel, markdown, *, blocks, thread_ts, broadcast, priority, preserve_unread_cursor, auto_chunk, attribution)`, `update`, `delete`, `send_typing`, `create_stream`, `stream` (async context manager), `preview_attribution` |
 | `client.threads` | `get_context(channel, thread_ts, limit=50)` → messages, participants, `formatted_transcript`; `iterate_replies`, `mark_read`, `subscribe`, `unsubscribe` (write Slack's subscription state); `watch(channel, thread_ts, after=None)`, `unwatch`, `watched()` (local only, see below) |
-| `client.files` | `upload(filename, content, …)` (3-step, streaming), `download_stream` / `download_bytes` (`max_bytes`, sign-in page detection), `get_info`, `delete` |
+| `client.files` | `upload(filename, content, …)` (3-step, streaming), `upload_many([UploadFile(…)], *, channel, thread_ts, markdown, attribution)` (up to 10 files and formatted text in one message → `UploadManyResult(files, channel, ts)`), `download_stream` / `download_bytes` (`max_bytes`, sign-in page detection), `get_info`, `delete` |
 | `client.search` | `messages`, `files`, `channels`, `people`, `iterate_messages`, `iterate_files` |
 | `client.presence` | `watch(user_ids, track_profile_and_dnd=False)` / `watch_profiles(user_ids)` → handle (`await h.unsubscribe()` / `async with`), `get_status(user_id)` |
 | `client.reactions` | `add(channel, ts, emoji)`, `remove` (idempotent) |

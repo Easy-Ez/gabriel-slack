@@ -21,6 +21,7 @@ if (!session) throw new Error("No session: run `gabriel auth login` first.");
 const client = GabrielClient.fromCookie({ ...session, loopGuard: { maxAutoRepliesPerMinute: 30 } });
 const created = new Set<string>();
 let fileId: string | undefined;
+const fileIds: string[] = [];
 const results: Array<[string, boolean, string]> = [];
 const receipts: string[] = [];
 const log = (line: string) => console.log(`[${new Date().toISOString().slice(11, 19)}] ${line}`);
@@ -87,6 +88,25 @@ await check("file upload + private download", async () => {
   const buf = await client.files.downloadBuffer(info.id, { maxBytes: 1024 });
   return `file ${info.id}, downloaded ${buf.byteLength} bytes, match=${buf.toString("utf8").includes("round trip")}`;
 });
+await check("files + formatted text in one message, then edit", async () => {
+  // 1×1 PNG, so Slack shows image previews.
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=", "base64");
+  const res = await client.files.uploadMany({
+    channel,
+    threadTs: rootTs,
+    markdown: "**two images**, one message · `code` · [link](https://example.com)",
+    files: [
+      { filename: "gabriel-a.png", content: png, mimeType: "image/png" },
+      { filename: "gabriel-b.png", content: png, mimeType: "image/png" },
+    ],
+  });
+  fileIds.push(...res.files.map((f) => f.id));
+  if (!res.ts) return `files ${res.files.map((f) => f.id).join(", ")}, but no message ts`;
+  created.add(res.ts);
+  await client.chat.update({ channel, ts: res.ts, markdown: "**edited** after sharing" });
+  const [msg] = await client.channels.getMessages({ channel, timestamps: [res.ts] });
+  return `ts=${res.ts}, files=${msg?.files.length ?? "?"}, markdown=${JSON.stringify(msg?.markdown ?? "")}`;
+});
 await check("thread context", async () => {
   const ctx = await client.threads.getContext({ channel, threadTs: rootTs, limit: 50 });
   return `${ctx.messages.length} messages, participants=${ctx.participants.length}`;
@@ -138,11 +158,11 @@ for (const ts of [...created].sort().reverse()) {
     (e) => log(`delete ${ts} failed: ${(e as Error).message}`),
   );
 }
-if (fileId) await client.files.delete(fileId).catch(() => {});
+for (const id of [fileId, ...fileIds]) if (id) await client.files.delete(id).catch(() => {});
 await client.stop({ drainMs: 3_000 });
 
 console.log("\n== round trip results ==");
 for (const [name, ok, detail] of results) console.log(`${ok ? "PASS" : "FAIL"}  ${name} — ${detail}`);
 console.log(`receipts (${receipts.length}): ${receipts.join(" | ") || "none"}`);
-console.log(`cleanup: deleted ${deleted}/${created.size} messages${fileId ? " + 1 file" : ""}`);
+console.log(`cleanup: deleted ${deleted}/${created.size} messages + ${(fileId ? 1 : 0) + fileIds.length} files`);
 process.exit(results.every(([, ok]) => ok) ? 0 : 1);

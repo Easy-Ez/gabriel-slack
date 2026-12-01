@@ -35,6 +35,7 @@ from .client.client import (
     RecoveryOptions,
 )
 from .client.context import EventContext, MessageMatcher, ReplyOptions
+from .client.files import MAX_FILES_PER_MESSAGE, UploadFile, UploadManyResult
 from .client.llm_context import to_llm_context
 from .client.presence import PRESENCE_FRAME_MAX_BYTES, PROFILE_POOL_CAP, PresenceStatus, SubscriptionHandle
 from .client.scope import ReadPolicy, ScopedClient, ScopedWriteAction, ScopePolicy, WritePolicy
@@ -108,6 +109,9 @@ __all__ = [
     "EventContextImpl",
     "EventStream",
     "FileInfo",
+    "MAX_FILES_PER_MESSAGE",
+    "UploadFile",
+    "UploadManyResult",
     "FileStateStore",
     "GabrielClient",
     "GabrielCore",

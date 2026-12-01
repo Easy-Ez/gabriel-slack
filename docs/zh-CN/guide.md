@@ -31,7 +31,7 @@
 | LLM 流式回复 | `ctx.replyStream()` / `client.chat.createStream()` | 打字机效果；对方在 Slack 里删掉回复时自动取消生成 |
 | 线程上下文 | `client.threads.getContext()` | 传根消息或任意子回复的 `ts`，拿到整条线程和给 LLM 用的文字记录 |
 | 关注同事状态 | `client.presence.watch()` | 上下线、自定义状态、勿扰变化；重连自动恢复且不刷屏 |
-| 文件 | `client.files.*` | 上传并分享；私有附件流式下载，可限制大小 |
+| 文件 | `client.files.*` | 上传并分享，几张图和带格式的文字可以放在同一条消息里；私有附件流式下载，可限制大小 |
 | 搜索 | `client.search.*` | 消息 / 文件 / 频道 / 成员，支持 `in:#频道 from:@用户 after:日期` 语法 |
 | 多轮对话 | `ctx.waitForReply()` | 在处理器里挂起等待下一条回复（例如审批确认） |
 | AI 沙箱 | `client.scope()` | 限定可读频道、禁用搜索、只能在触发线程回复、人工审批 |
@@ -185,7 +185,7 @@ client.on("message.created", async (evt, ctx) => {
 | :--- | :--- |
 | `client.chat` | `send({ channel, markdown \| blocks, threadTs?, broadcast?, priority?, preserveUnreadCursor?, autoChunk? })`、`update`、`delete`、`sendTyping`、`createStream` |
 | `client.threads` | `getContext({ channel, threadTs, limit })`、`iterateReplies`、`markRead`、`subscribe`、`unsubscribe`（会改 Slack 上的订阅状态）；`watch({ channel, threadTs, after? })`、`unwatch`、`watched()`（只在本地生效） |
-| `client.files` | `upload`、`downloadStream` / `downloadBuffer`（`maxBytes`）、`getInfo`、`delete` |
+| `client.files` | `upload`、`uploadMany`（最多 10 个文件和一段带格式的文字合成一条消息，返回这条消息的 `ts`）、`downloadStream` / `downloadBuffer`（`maxBytes`）、`getInfo`、`delete` |
 | `client.search` | `messages`、`files`、`channels`、`people`、`iterateMessages`、`iterateFiles` |
 | `client.presence` | `watch(userIds, { trackProfileAndDnd })`、`watchProfiles(userIds)`、`getStatus(userId)` |
 | `client.reactions` | `add`、`remove`（重复添加 / 移除不报错） |

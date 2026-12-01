@@ -144,6 +144,8 @@ const KNOWN_MESSAGE_SUBTYPES = new Set([
 ]);
 
 const CONTROL_TYPES = new Set(["hello", "pong", "reconnect_url", "goodbye", "error"]);
+/** Socket states in which no echo of a write can arrive. */
+const NO_ECHO_STATES = new Set<WsState>(["DISCONNECTED", "STOPPED", "AUTH_DEAD"]);
 
 /**
  * High-level semantic client: ordered, hydrated, loop-guarded events and domain APIs,
@@ -290,7 +292,15 @@ export class GabrielClient {
       },
       watched: () => this.marks.explicitWatches(),
     });
-    this.files = new FilesApi(this.core, this.hydrator, (id) => this.registry.registerClientMsgId(id));
+    this.files = new FilesApi(this.core, this.hydrator, {
+      noteClientMsgId: (id) => this.registry.registerClientMsgId(id),
+      beforeAutoWrite: (channel, threadTs) => this.checkLoop(channel, threadTs),
+      attribution: (override, channel, threadTs) => this.chat.previewAttribution(override, { channel, ...(threadTs ? { threadTs } : {}) }),
+      // Without a socket no echo can arrive: answer from what was already seen instead of waiting.
+      echoTs: (id, ms) => this.chat.echoTs(id, NO_ECHO_STATES.has(this.core.wsState) ? 0 : ms),
+      noteSentTs: (ts) => this.registry.registerSentTs(ts),
+      noteThreadActivity: (channel, threadTs) => this.marks.watchThread(channel, threadTs),
+    });
     this.search = new SearchApi(this.core, this.hydrator);
     this.reactions = new ReactionsApi(this.core);
     this.users = new UsersApi(this.hydrator);

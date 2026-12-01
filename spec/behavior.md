@@ -329,6 +329,34 @@ default and is a self-declared display hint: any client can write the same block
 * SDKs expose a pure renderer and `chat.previewAttribution(override?)` returning the exact
   `{ text, block }` that would be written (or `null` when disabled).
 
+### 9.2 Files with a message
+
+Uploading is three steps: `files.getUploadURL` (name and byte length) → POST the bytes to the
+returned URL → `files.completeUpload`, which shares the files when a `channel` is given and carries
+the share message's `client_msg_id` (§8).
+
+* `files.upload` uploads one file; its `introMarkdown` is sent as a plain-text `rich_text` block
+  (no Markdown formatting, no attribution).
+* `files.uploadMany` shares **1–10** files in **one** message, in the order given, as the Slack
+  client does when files are attached to a draft. Optional `markdown` is sent as a `markdown`
+  block, after the attribution block when attribution is on (§9.1 rules, including scoped views
+  rejecting overrides); with attribution on and no `markdown`, the message carries the attribution
+  block alone. Every file is uploaded before `files.completeUpload` is called; a failed file fails
+  the call before anything is shared and the error names the file (`file 2 of 3 (b.png): …`).
+* The text must fit one message: `markdown` longer than the §9 budget (less the attribution line)
+  fails with `MSG_TOO_LONG` before any upload. Arguments are validated before any request.
+* The result names the share message's `ts` when `files[].shares.{public,private}[channel][].ts`
+  is present in the response, else from this client's echo carrying the same `client_msg_id`,
+  waited for up to `messageTimeoutMs` (default 5 s; not waited for while the socket is
+  disconnected or stopped). The `ts` is registered as sent by this client, so `chat.update` /
+  `chat.delete` on it behave as for any other message the SDK sent. It is absent when neither
+  source names it in time.
+* A share into a thread (either call) adds the thread to the activity list (§10.1), as `chat.send`
+  does.
+* Shares are not part of the same-channel FIFO (§9): a `chat.send` still queued for the channel can
+  land after a share started later. Callers that need the order await the send first.
+* Writes inside handlers count toward the loop guard (§8).
+
 ## 10. Recovery
 
 * Watermarks per channel (and per watched thread) advance only on `message.created`, only up
@@ -424,6 +452,17 @@ download size capped, writes limited to an action allow-list and — with
 optional disclosure suffix is appended to written content, and an approval hook is consulted
 for every write. Violations fail with `SCOPE_POLICY_VIOLATION` and are logged. Scoped views
 never expose the low-level core.
+
+The approval hook gets the action and its params; text is passed as the caller wrote it, before the
+disclosure suffix (Python uses snake_case keys). Both upload calls use the action `files.upload`:
+
+| Call | Params |
+| :--- | :--- |
+| `files.upload` | `{ filename, channel, threadTs, introMarkdown }` |
+| `files.uploadMany` | `{ filenames, channel, threadTs, markdown }` |
+
+`files.uploadMany` has no `filename`; a hook that checks file names reads `filenames` as well.
+An `attribution` override, if given, is also passed and refused before the hook runs.
 
 `toLLMContext()` separates metadata from body and marks the body as untrusted; sequences that
 could close the envelope are neutralized. Link previews (§6.5) follow the body in their own

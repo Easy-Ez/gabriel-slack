@@ -33,9 +33,13 @@ export type {
   ThreadContext,
   ThreadMessage,
   ThreadWatchResult,
+  UploadFile,
+  UploadManyOptions,
+  UploadManyResult,
   UploadOptions,
   WatchedThread,
 } from "./client/apis.js";
+export { MAX_FILES_PER_MESSAGE } from "./client/apis.js";
 export { ScopedClient } from "./client/scope.js";
 export type { ScopePolicy, ScopedWriteAction } from "./client/scope.js";
 export { toLLMContext } from "./client/llm-context.js";
