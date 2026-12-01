@@ -71,7 +71,7 @@ from .context import (
     trigger_of,
 )
 from .executor import JobHandle, KeyedExecutor
-from .files import FilesApi
+from .files import FilesApi, FilesHooks
 from .hydrator import HydrationResult, Hydrator, UsergroupRecord
 from .origin import LoopBreaker, SelfRegistry
 from .presence import PresenceApi
@@ -184,6 +184,8 @@ KNOWN_MESSAGE_SUBTYPES: frozenset[str] = frozenset(
 )  # fmt: skip
 
 _CONTROL_TYPES = frozenset({"hello", "pong", "reconnect_url", "goodbye", "error"})
+#: Socket states in which no echo of a write can arrive.
+_NO_ECHO_STATES: frozenset[WsState] = frozenset({"DISCONNECTED", "STOPPED", "AUTH_DEAD"})
 
 _COMPLETE_HYDRATION = HydrationResult(True)
 
@@ -493,7 +495,22 @@ class GabrielClient:
                 ],
             ),
         )
-        self.files = FilesApi(self.core, self._hydrator, self._registry.register_client_msg_id)
+        self.files = FilesApi(
+            self.core,
+            self._hydrator,
+            FilesHooks(
+                note_client_msg_id=self._registry.register_client_msg_id,
+                before_auto_write=self._check_loop,
+                attribution=lambda override, channel, thread_ts: self.chat.preview_attribution(
+                    override, channel=channel, thread_ts=thread_ts
+                ),
+                # Without a socket no echo can arrive: answer from what was already seen instead of waiting.
+                echo_ts=lambda cmid, timeout: self.chat.echo_ts(
+                    cmid, 0 if self.core.ws_state in _NO_ECHO_STATES else timeout
+                ),
+                note_sent_ts=self._registry.register_sent_ts,
+            ),
+        )
         self.search = SearchApi(self.core, self._hydrator)
         self.reactions = ReactionsApi(self.core)
         self.users = UsersApi(self._hydrator)

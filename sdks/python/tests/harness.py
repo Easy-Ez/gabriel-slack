@@ -207,6 +207,10 @@ class FakeSlack:
         self.users: dict[str, dict[str, Any]] = {}
         self.channels: dict[str, dict[str, Any]] = {}
         self.file_bodies: dict[str, FileBody] = {}
+        #: Bytes posted to upload URLs (step 2 of files.upload), as (path, body).
+        self.uploads: list[tuple[str, bytes]] = []
+        #: HTTP status the upload URL answers with, per upload (1-based); default 200.
+        self.upload_status: Callable[[int], int] = lambda _n: 200
         self.posted_ts = 1_800_000_000
         self._api: dict[str, ApiHandler] = {}
         self._api_counts: dict[str, int] = {}
@@ -321,6 +325,10 @@ class FakeSlack:
             if isinstance(result, httpx.Response):
                 return result
             return json_response(result)
+        if host == "files.slack.com" and request.method == "POST" and url.path.startswith("/upload/"):
+            body_bytes = await request.aread()
+            self.uploads.append((url.path, body_bytes))
+            return httpx.Response(self.upload_status(len(self.uploads)), text="OK")
         if host == "files.slack.com":
             f = self.file_bodies.get(url.path)
             if f is None:

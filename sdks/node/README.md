@@ -185,7 +185,7 @@ Middleware wraps every handler: `client.use(async (evt, ctx, next) => { …; awa
 | :--- | :--- |
 | `client.chat` | `send({ channel, markdown \| blocks, threadTs?, broadcast?, priority?, preserveUnreadCursor?, autoChunk? })`, `update`, `delete`, `sendTyping`, `createStream` |
 | `client.threads` | `getContext({ channel, threadTs, limit })` → messages, participants, `formattedTranscript`; `iterateReplies`, `markRead`, `subscribe`, `unsubscribe` (write Slack's subscription state); `watch({ channel, threadTs, after? })`, `unwatch`, `watched()` (local only, see below) |
-| `client.files` | `upload` (3-step, streaming), `downloadStream` / `downloadBuffer` (`maxBytes`, sign-in page detection), `getInfo`, `delete` |
+| `client.files` | `upload` (3-step, streaming), `uploadMany({ files, channel?, threadTs?, markdown?, attribution? })` (up to 10 files and formatted text in one message → `{ files, ts? }`), `downloadStream` / `downloadBuffer` (`maxBytes`, sign-in page detection), `getInfo`, `delete` |
 | `client.search` | `messages`, `files`, `channels`, `people`, `iterateMessages`, `iterateFiles` (highlight markers stripped, de-duplicated) |
 | `client.presence` | `watch(userIds, { trackProfileAndDnd })` / `watchProfiles(userIds)` → handle (`unsubscribe()` / `await using`), `getStatus(userId)` |
 | `client.reactions` | `add`, `remove` (idempotent) |

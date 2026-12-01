@@ -142,6 +142,7 @@ class ChatApi:
         self._bucket = TokenBucket(rate, max(1, math.ceil(rate * 2)))
         self._channel_tails: dict[str, asyncio.Future[None]] = {}
         self._echoes: LruCache[str, str] = LruCache(2000, 5 * 60.0)
+        self._echo_waiters: dict[str, list[asyncio.Future[str]]] = {}
         self._sent_at: LruCache[str, float] = LruCache(5000, 60.0)
         self._typing_at: LruCache[str, float] = LruCache(1000, 60.0)
         self._streams: set[StreamControllerImpl] = set()
@@ -152,6 +153,30 @@ class ChatApi:
     def note_echo(self, client_msg_id: str, ts: str) -> None:
         """Records a WebSocket echo of a message the SDK sent (dual-channel confirmation)."""
         self._echoes.set(client_msg_id, ts)
+        for waiter in self._echo_waiters.pop(client_msg_id, []):
+            if not waiter.done():
+                waiter.set_result(ts)
+
+    async def echo_ts(self, client_msg_id: str, timeout: float) -> str | None:
+        """ts of this client's echo carrying ``client_msg_id``: at once if seen, else when it arrives.
+
+        Returns ``None`` after ``timeout`` seconds.
+        """
+        seen = self._echoes.get(client_msg_id)
+        if seen is not None or timeout <= 0:
+            return seen
+        waiter: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        self._echo_waiters.setdefault(client_msg_id, []).append(waiter)
+        try:
+            return await asyncio.wait_for(waiter, timeout)
+        except TimeoutError:
+            return None
+        finally:
+            waiters = self._echo_waiters.get(client_msg_id)
+            if waiters is not None and waiter in waiters:
+                waiters.remove(waiter)
+                if not waiters:
+                    del self._echo_waiters[client_msg_id]
 
     def note_deleted(self, ts: str) -> None:
         """Called by the client for every message.deleted frame (cancels affected streams)."""

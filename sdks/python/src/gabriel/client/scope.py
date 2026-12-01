@@ -38,7 +38,7 @@ if TYPE_CHECKING:
         UsersApi,
     )
     from .chat import ChatApi, SendResult, UpdateResult
-    from .files import FileLike, FilesApi, UploadContent
+    from .files import FileLike, FilesApi, UploadContent, UploadFile, UploadManyResult
     from .origin import SelfRegistry
     from .presence import PresenceApi, PresenceStatus
     from .stream import StreamController, StreamResult
@@ -265,6 +265,31 @@ class _ScopedFiles:
             channel=channel,
             thread_ts=thread_ts,
             intro_markdown=self._scope._with_suffix(intro_markdown),
+        )
+
+    async def upload_many(
+        self,
+        files: Sequence[UploadFile],
+        *,
+        channel: str | None = None,
+        thread_ts: str | None = None,
+        markdown: str | None = None,
+        attribution: AttributionOverride | None = None,
+        message_timeout: float = 5.0,
+    ) -> UploadManyResult:
+        await self._scope._check_write(
+            "files.upload",
+            _Target(channel=channel, thread_ts=thread_ts),
+            _with_attribution(
+                {"filenames": [getattr(f, "filename", None) for f in files], "channel": channel}, attribution
+            ),
+        )
+        return await self._files.upload_many(
+            files,
+            channel=channel,
+            thread_ts=thread_ts,
+            markdown=self._scope._with_suffix(markdown),
+            message_timeout=message_timeout,
         )
 
     async def get_info(self, file_id: str) -> FileInfo:
@@ -619,7 +644,7 @@ class ScopedClient:
         if w is not None and w.allowed_actions is not None and action not in w.allowed_actions:
             raise self._deny(action, "action is not in write.allowed_actions")
         # A scoped caller (an LLM tool) must not claim `review: "confirmed"` or drop the line.
-        if action.startswith("chat.") and params.get("attribution") is not None:
+        if (action.startswith("chat.") or action == "files.upload") and params.get("attribution") is not None:
             raise self._deny(action, "attribution overrides are not allowed; the client's default attribution applies")
         if w is not None and w.target_scope == "trigger_thread_only":
             trigger = current_trigger()

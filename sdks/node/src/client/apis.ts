@@ -3,7 +3,8 @@ import { Readable } from "node:stream";
 import type { GabrielCore } from "../core/core.js";
 import { GabrielError } from "../errors.js";
 import { attachmentEntityIds, attributionUserIds, extractLinkPreviews, extractMentions, mentionReasonsOf, renderMessageMarkdown, toFileRefs } from "../events/normalize.js";
-import { parseAttribution, splitAttribution, type MessageAttribution } from "../markdown/attribution.js";
+import { parseAttribution, splitAttribution, type AttributionOverride, type MessageAttribution, type RenderedAttribution } from "../markdown/attribution.js";
+import { DEFAULT_CHUNK_BUDGET, measureMarkdown } from "../markdown/chunker.js";
 import type { ChannelRef, DndInfo, FileRef, LinkPreview, Mention, MentionReason, UserRef } from "../events/types.js";
 import { toChannelRecord, toUserRecord, type Hydrator, type UserRecord } from "./hydrator.js";
 import { assertChannelId, assertFileId, assertNonEmptyString, assertTs, assertUserId, compareTs, isTs, normalizeEmoji } from "../util/validate.js";
@@ -334,7 +335,8 @@ const NON_RETRYABLE_UPLOAD = new Set([
   "dlp_user_warning",
 ]);
 
-export interface UploadOptions {
+/** One file of an upload. */
+export interface UploadFile {
   filename: string;
   /** Buffer, web/Node readable stream, or text (a string is file content, never a path). */
   content: Buffer | Uint8Array | ReadableStream<Uint8Array> | Readable | string;
@@ -342,34 +344,188 @@ export interface UploadOptions {
   size?: number;
   title?: string;
   mimeType?: string;
+}
+
+export interface UploadOptions extends UploadFile {
   channel?: string;
   threadTs?: string;
-  /** Plain-text message posted with the file. */
+  /** Plain-text message posted with the file (Markdown is not rendered; see {@link UploadManyOptions.markdown}). */
   introMarkdown?: string;
+}
+
+/** Most files one message can carry, as in the Slack client. */
+export const MAX_FILES_PER_MESSAGE = 10;
+
+export interface UploadManyOptions {
+  /** 1 to {@link MAX_FILES_PER_MESSAGE} files, shown in this order. */
+  files: UploadFile[];
+  /** Shares every file in one message here; without it the files are uploaded but not shared. */
+  channel?: string;
+  threadTs?: string;
+  /**
+   * Standard Markdown shown above the files in the same message, formatted like `chat.send`
+   * (a `markdown` block). It must fit one message: longer text fails with `MSG_TOO_LONG` before
+   * anything is uploaded. Requires `channel`.
+   */
+  markdown?: string;
+  /** Overrides the client's `attribution` for this message (`false` = none). Spec §9.1. */
+  attribution?: AttributionOverride;
+  /**
+   * How long to wait for this client's WebSocket echo of the message when the response does not
+   * name its ts (default 5000 ms; 0 = do not wait). Only used with `channel`.
+   */
+  messageTimeoutMs?: number;
+}
+
+export interface UploadManyResult {
+  /** The uploaded files, in the order given. */
+  files: FileInfo[];
+  /** Set when the files were shared. */
+  channel?: string;
+  /**
+   * ts of the message that carries the files (for `chat.update` / `chat.delete`). Absent when
+   * Slack named it neither in the response nor in an echo within `messageTimeoutMs`.
+   */
+  ts?: string;
+}
+
+/** What the client wires into {@link FilesApi}. */
+export interface FilesHooks {
+  /** Registers the share message's client_msg_id so its echo is recognized as this client's. */
+  noteClientMsgId?(id: string): void;
+  /** Loop guard for writes made inside a handler (throws `LOOP_DETECTED`). */
+  beforeAutoWrite?(channel: string, threadTs: string | undefined): void;
+  /** The attribution a share message carries (`chat.previewAttribution`), or null. */
+  attribution?(override: AttributionOverride | undefined, channel: string, threadTs: string | undefined): RenderedAttribution | null;
+  /** ts of this client's echo carrying `clientMsgId`, or undefined after `timeoutMs`. */
+  echoTs?(clientMsgId: string, timeoutMs: number): Promise<string | undefined>;
+  /** Records a ts this client wrote (origin detection, scoped edits). */
+  noteSentTs?(ts: string): void;
+}
+
+const DEFAULT_MESSAGE_TIMEOUT_MS = 5_000;
+
+/** ts of the message that shares these files in `channel`, if the file objects carry it. */
+function shareTsOf(files: Obj[], channel: string): string | undefined {
+  for (const f of files) {
+    const shares = o(f.shares);
+    for (const kind of ["public", "private"]) {
+      const list = o(shares[kind])[channel];
+      if (!Array.isArray(list)) continue;
+      for (const entry of list) {
+        const ts = s(o(entry).ts);
+        if (ts && isTs(ts)) return ts;
+      }
+    }
+  }
+  return undefined;
 }
 
 export class FilesApi {
   constructor(
     private readonly core: GabrielCore,
     private readonly h: Hydrator,
-    /** Registers the share message's client_msg_id so its echo is recognized as this client's. */
-    private readonly onClientMsgId: (id: string) => void = () => {},
+    private readonly hooks: FilesHooks = {},
   ) {}
 
   /** Three-step upload: files.getUploadURL → POST bytes → files.completeUpload (shares if channel given). */
   async upload(opts: UploadOptions): Promise<FileInfo> {
-    const filename = assertNonEmptyString(opts.filename, "filename", 255);
-    if (/[\\/\0]/.test(filename)) throw new GabrielError("INVALID_ARGUMENT", "filename must not contain path separators");
+    const file = this.checkFile(opts);
     const channel = opts.channel === undefined ? undefined : assertChannelId(opts.channel);
     if (opts.threadTs !== undefined) assertTs(opts.threadTs, "threadTs");
+    const fileId = await this.putFile(file);
+    const intro = opts.introMarkdown
+      ? [{ type: "rich_text", elements: [{ type: "rich_text_section", elements: [{ type: "text", text: opts.introMarkdown }] }] }]
+      : undefined;
+    const { files } = await this.complete([{ id: fileId, title: opts.title ?? file.filename }], channel, opts.threadTs, intro);
+    return toFileInfo(files[0] ?? { id: fileId, name: file.filename });
+  }
+
+  /**
+   * Uploads several files and shares them in one message, with optional Markdown above them —
+   * what the Slack client sends when you attach files and write text. The attribution line
+   * (spec §9.1) is added like on `chat.send`. Files are uploaded one by one; if one fails, the
+   * call throws before anything is shared (the error names the file).
+   */
+  async uploadMany(opts: UploadManyOptions): Promise<UploadManyResult> {
+    if (!Array.isArray(opts.files) || opts.files.length === 0 || opts.files.length > MAX_FILES_PER_MESSAGE) {
+      throw new GabrielError("INVALID_ARGUMENT", `files.uploadMany: pass 1 to ${MAX_FILES_PER_MESSAGE} files`);
+    }
+    const files = opts.files.map((f) => this.checkFile(f));
+    const channel = opts.channel === undefined ? undefined : assertChannelId(opts.channel);
+    const threadTs = opts.threadTs === undefined ? undefined : assertTs(opts.threadTs, "threadTs");
+    if (threadTs && !channel) throw new GabrielError("INVALID_ARGUMENT", "files.uploadMany: `threadTs` requires `channel`");
+    if (opts.markdown !== undefined) {
+      if (!channel) throw new GabrielError("INVALID_ARGUMENT", "files.uploadMany: `markdown` requires `channel`");
+      if (typeof opts.markdown !== "string" || opts.markdown.trim().length === 0) {
+        throw new GabrielError("INVALID_ARGUMENT", "files.uploadMany: `markdown` must be a non-empty string");
+      }
+    }
+    const waitMs = opts.messageTimeoutMs ?? DEFAULT_MESSAGE_TIMEOUT_MS;
+    if (!Number.isFinite(waitMs) || waitMs < 0) throw new GabrielError("INVALID_ARGUMENT", "files.uploadMany: `messageTimeoutMs` must be >= 0");
+
+    let blocks: unknown[] | undefined;
+    if (channel) {
+      const attribution = this.hooks.attribution?.(opts.attribution, channel, threadTs) ?? null;
+      if (opts.markdown !== undefined) {
+        const budget = DEFAULT_CHUNK_BUDGET - (attribution ? measureMarkdown(attribution.text).effective : 0);
+        const size = measureMarkdown(opts.markdown).effective;
+        if (size > budget) {
+          throw new GabrielError("MSG_TOO_LONG", `files.uploadMany: \`markdown\` is ${size} characters as Slack counts them; one message fits ${budget}. Send long text with chat.send.`);
+        }
+      }
+      const body = opts.markdown !== undefined ? [{ type: "markdown", text: opts.markdown }] : [];
+      blocks = attribution ? [attribution.block, ...body] : body.length ? body : undefined;
+      this.hooks.beforeAutoWrite?.(channel, threadTs);
+    }
+
+    const ids: string[] = [];
+    for (const [i, file] of files.entries()) {
+      try {
+        ids.push(await this.putFile(file));
+      } catch (err) {
+        if (err instanceof GabrielError) {
+          throw new GabrielError(err.code, `file ${i + 1} of ${files.length} (${file.filename}): ${err.message}`, {
+            cause: err,
+            ...(err.rawSlackError ? { rawSlackError: err.rawSlackError } : {}),
+            ...(err.attempts ? { attempts: err.attempts } : {}),
+          });
+        }
+        throw err;
+      }
+    }
+    const { files: raw, clientMsgId } = await this.complete(
+      files.map((f, i) => ({ id: ids[i]!, title: f.title ?? f.filename })),
+      channel,
+      threadTs,
+      blocks,
+    );
+    const byId = new Map(raw.map((f) => [s(f.id), f]));
+    const infos = files.map((f, i) => toFileInfo(byId.get(ids[i]!) ?? { id: ids[i]!, name: f.filename }));
+    if (!channel) return { files: infos };
+    const ts = shareTsOf(raw, channel) ?? (waitMs > 0 ? await this.hooks.echoTs?.(clientMsgId, waitMs) : undefined);
+    if (ts) this.hooks.noteSentTs?.(ts);
+    return { files: infos, channel, ...(ts ? { ts } : {}) };
+  }
+
+  private checkFile<T extends UploadFile>(file: T): T & { filename: string } {
+    if (!file || typeof file !== "object") throw new GabrielError("INVALID_ARGUMENT", "file must be an object");
+    const filename = assertNonEmptyString(file.filename, "filename", 255);
+    if (/[\\/\0]/.test(filename)) throw new GabrielError("INVALID_ARGUMENT", "filename must not contain path separators");
+    return { ...file, filename };
+  }
+
+  /** Steps 1 and 2 of an upload: reserves the file and posts its bytes. Returns the file ID. */
+  private async putFile(file: UploadFile): Promise<string> {
+    const filename = file.filename;
     let body: Buffer | ReadableStream<Uint8Array>;
     let length: number;
-    if (typeof opts.content === "string") body = Buffer.from(opts.content, "utf8");
-    else if (opts.content instanceof Uint8Array) body = Buffer.from(opts.content);
-    else if (opts.content instanceof Readable) body = Readable.toWeb(opts.content) as ReadableStream<Uint8Array>;
-    else body = opts.content;
+    if (typeof file.content === "string") body = Buffer.from(file.content, "utf8");
+    else if (file.content instanceof Uint8Array) body = Buffer.from(file.content);
+    else if (file.content instanceof Readable) body = Readable.toWeb(file.content) as ReadableStream<Uint8Array>;
+    else body = file.content;
     if (Buffer.isBuffer(body)) length = body.byteLength;
-    else if (typeof opts.size === "number" && opts.size >= 0) length = opts.size;
+    else if (typeof file.size === "number" && file.size >= 0) length = file.size;
     else {
       // Unknown length: the protocol needs it up front, so buffer the stream.
       body = Buffer.from(await new Response(body).arrayBuffer());
@@ -387,7 +543,7 @@ export class FilesApi {
 
     const attempts = Buffer.isBuffer(body) ? 3 : 1;
     for (let i = 0; ; i++) {
-      const { stream, contentType } = multipartBody("file", filename, opts.mimeType ?? "application/octet-stream", body);
+      const { stream, contentType } = multipartBody("file", filename, file.mimeType ?? "application/octet-stream", body);
       try {
         const resp = await this.core.http.fetchAuthenticated(
           uploadUrl,
@@ -403,26 +559,32 @@ export class FilesApi {
         if (i + 1 >= attempts) throw err;
       }
     }
+    return fileId;
+  }
 
+  /** Step 3: files.completeUpload, which shares the files in one message when `channel` is given. */
+  private async complete(
+    files: Array<{ id: string; title: string }>,
+    channel: string | undefined,
+    threadTs: string | undefined,
+    blocks: unknown[] | undefined,
+  ): Promise<{ files: Obj[]; clientMsgId: string }> {
     const clientMsgId = randomUUID();
-    this.onClientMsgId(clientMsgId);
+    this.hooks.noteClientMsgId?.(clientMsgId);
     try {
-      const intro = opts.introMarkdown
-        ? [{ type: "rich_text", elements: [{ type: "rich_text_section", elements: [{ type: "text", text: opts.introMarkdown }] }] }]
-        : undefined;
-      const res = await this.core.callWebApi<{ files?: Obj[] }>(
+      const res = await this.core.callWebApi<{ files?: unknown[] }>(
         "files.completeUpload",
         {
-          files: [{ id: fileId, title: opts.title ?? filename }],
+          files,
           ...(channel ? { channel } : {}),
-          ...(opts.threadTs ? { thread_ts: opts.threadTs } : {}),
-          ...(intro ? { blocks: intro } : {}),
+          ...(threadTs ? { thread_ts: threadTs } : {}),
+          ...(blocks ? { blocks } : {}),
           client_msg_id: clientMsgId,
         },
         { reason: "upload-queue", retry: "none" },
       );
-      const info = toFileInfo(res.files?.[0] ?? { id: fileId, name: filename });
-      return info;
+      const raw = Array.isArray(res.files) ? res.files.filter((f): f is Obj => !!f && typeof f === "object") : [];
+      return { files: raw, clientMsgId };
     } catch (err) {
       const raw = (err as GabrielError).rawSlackError;
       if (raw && NON_RETRYABLE_UPLOAD.has(raw)) throw new GabrielError("PERMISSION_DENIED", `upload rejected: ${raw}`, { rawSlackError: raw });

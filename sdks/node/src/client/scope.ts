@@ -1,7 +1,7 @@
 import { GabrielError } from "../errors.js";
 import type { ChannelRef, DndInfo, UserRef } from "../events/types.js";
 import type { Logger } from "../util/logger.js";
-import type { ActivityApi, ActivityItem, ActivityType, ChannelsApi, DirectConversation, FileInfo, FilesApi, HistoryMessage, ReactionsApi, SearchApi, SearchMessageHit, SearchOptions, SearchPage, ThreadContext, ThreadMessage, ThreadsApi, UploadOptions, UsersApi } from "./apis.js";
+import type { ActivityApi, ActivityItem, ActivityType, ChannelsApi, DirectConversation, FileInfo, FilesApi, HistoryMessage, ReactionsApi, SearchApi, SearchMessageHit, SearchOptions, SearchPage, ThreadContext, ThreadMessage, ThreadsApi, UploadManyOptions, UploadManyResult, UploadOptions, UsersApi } from "./apis.js";
 import type { ChatApi, CreateStreamOptions, SendOptions, SendResult, UpdateOptions } from "./chat.js";
 import { currentTrigger } from "./context.js";
 import type { SelfRegistry } from "./origin.js";
@@ -65,6 +65,7 @@ export class ScopedClient {
   };
   readonly files: {
     upload(opts: UploadOptions): Promise<FileInfo>;
+    uploadMany(opts: UploadManyOptions): Promise<UploadManyResult>;
     getInfo(fileId: string): Promise<FileInfo>;
     delete(fileId: string): Promise<void>;
     downloadStream(file: string | { urlPrivate: string; mimeType?: string; size?: number; id?: string }, opts?: { maxBytes?: number; signal?: AbortSignal }): Promise<ReadableStream<Uint8Array>>;
@@ -209,6 +210,15 @@ export class ScopedClient {
         const intro = withSuffix(opts.introMarkdown);
         return api.files.upload({ ...opts, ...(intro !== undefined ? { introMarkdown: intro } : {}) });
       },
+      async uploadMany(opts) {
+        await self.checkWrite(
+          "files.upload",
+          { ...(opts.channel ? { channel: opts.channel } : {}), ...(opts.threadTs ? { threadTs: opts.threadTs } : {}) },
+          { filenames: (opts.files ?? []).map((f) => f?.filename), channel: opts.channel, ...(opts.attribution !== undefined ? { attribution: opts.attribution } : {}) },
+        );
+        const md = withSuffix(opts.markdown);
+        return api.files.uploadMany({ ...opts, ...(md !== undefined ? { markdown: md } : {}) });
+      },
       async getInfo(fileId) {
         const info = await api.files.getInfo(fileId);
         if (policy.read?.channels && !(info.sharedIn ?? []).some((c) => policy.read!.channels!.includes(c))) throw self.deny("files.getInfo", "file is not shared in an allowed channel");
@@ -328,7 +338,7 @@ export class ScopedClient {
     const w = this.policy.write;
     if (w?.allowedActions && !w.allowedActions.includes(action)) throw this.deny(action, "action is not in write.allowedActions");
     // A scoped caller (an LLM tool) must not claim `review: "confirmed"` or drop the line.
-    if (action.startsWith("chat.") && (params as { attribution?: unknown } | undefined)?.attribution !== undefined) {
+    if ((action.startsWith("chat.") || action === "files.upload") && (params as { attribution?: unknown } | undefined)?.attribution !== undefined) {
       throw this.deny(action, "attribution overrides are not allowed; the client's default attribution applies");
     }
     if (w?.targetScope === "trigger_thread_only") {

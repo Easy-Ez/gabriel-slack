@@ -82,6 +82,10 @@ export class FakeSlack {
   private readonly api = new Map<string, ApiHandler>();
   private readonly apiCounts = new Map<string, number>();
   fileBodies = new Map<string, { body: Uint8Array; contentType: string }>();
+  /** Bytes posted to upload URLs (step 2 of files.upload), by path. */
+  readonly uploads: Array<{ path: string; body: string }> = [];
+  /** HTTP status the upload URL answers with, per upload (1-based); default 200. */
+  uploadStatus: (n: number) => number = () => 200;
   postedTs = 1_800_000_000;
 
   constructor() {
@@ -173,6 +177,11 @@ export class FakeSlack {
       const result = await handler(fields, n);
       if (result instanceof Response) return result;
       return json(result);
+    }
+    if (url.hostname === "files.slack.com" && init?.method === "POST" && url.pathname.startsWith("/upload/")) {
+      const body = await new Response(init.body as ConstructorParameters<typeof Response>[0]).text();
+      this.uploads.push({ path: url.pathname, body });
+      return new Response("OK", { status: this.uploadStatus(this.uploads.length) });
     }
     if (url.hostname === "files.slack.com") {
       const f = this.fileBodies.get(url.pathname);

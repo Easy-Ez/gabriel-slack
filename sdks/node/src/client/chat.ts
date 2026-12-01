@@ -122,6 +122,7 @@ export class ChatApi {
   private readonly bucket: TokenBucket;
   private readonly channelTails = new Map<string, Promise<unknown>>();
   private readonly echoes = new LruCache<string, string>(2000, 5 * 60_000);
+  private readonly echoWaiters = new Map<string, Array<(ts: string | undefined) => void>>();
   private readonly sentAt = new LruCache<string, number>(5000, 60_000);
   private readonly typingAt = new LruCache<string, number>(1000, 60_000);
   private readonly streams = new Set<StreamControllerImpl>();
@@ -148,6 +149,27 @@ export class ChatApi {
   /** Records a WebSocket echo of a message the SDK sent (dual-channel confirmation). */
   noteEcho(clientMsgId: string, ts: string): void {
     this.echoes.set(clientMsgId, ts);
+    const waiters = this.echoWaiters.get(clientMsgId);
+    if (!waiters) return;
+    this.echoWaiters.delete(clientMsgId);
+    for (const resolve of waiters) resolve(ts);
+  }
+
+  /** ts of this client's echo carrying `clientMsgId`: at once if seen, else when it arrives, or undefined after `timeoutMs`. */
+  echoTs(clientMsgId: string, timeoutMs: number): Promise<string | undefined> {
+    const seen = this.echoes.get(clientMsgId);
+    if (seen !== undefined || timeoutMs <= 0) return Promise.resolve(seen);
+    return new Promise((resolve) => {
+      const done = (ts: string | undefined) => {
+        clearTimeout(timer);
+        const list = this.echoWaiters.get(clientMsgId)?.filter((w) => w !== done);
+        if (list?.length) this.echoWaiters.set(clientMsgId, list);
+        else this.echoWaiters.delete(clientMsgId);
+        resolve(ts);
+      };
+      const timer = setTimeout(() => done(undefined), timeoutMs);
+      this.echoWaiters.set(clientMsgId, [...(this.echoWaiters.get(clientMsgId) ?? []), done]);
+    });
   }
 
   /** Called by the client for every message.deleted frame (cancels affected streams). */
