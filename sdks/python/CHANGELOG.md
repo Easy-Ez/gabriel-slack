@@ -16,7 +16,7 @@ All notable changes to the Python SDK are documented here. The format follows
   `UploadManyResult(files, channel, ts)`, where `ts` is the share message (from the response or this
   client's echo, waited for up to `message_timeout` seconds, default 5) and works with
   `chat.update` / `chat.delete`. Scoped views apply the disclosure suffix and refuse attribution
-  overrides. `files.upload` is unchanged.
+  overrides. `files.upload` still sends its intro as plain text, without attribution.
   - The approval hook of a scoped view gets action `files.upload` with
     `{"filenames", "channel", "thread_ts", "markdown"}` (no `"filename"`: a hook that checks file
     names should read `"filenames"`).
