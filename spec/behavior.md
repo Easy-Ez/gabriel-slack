@@ -350,7 +350,7 @@ the share message's `client_msg_id` (§8).
   waited for up to `messageTimeoutMs` (default 5 s; not waited for while the socket is
   disconnected or stopped). The `ts` is registered as sent by this client, so `chat.update` /
   `chat.delete` on it behave as for any other message the SDK sent. It is absent when neither
-  source names it in time; callers MUST handle a missing `ts`.
+  source names it in time.
 * A share into a thread (either call) adds the thread to the activity list (§10.1), as `chat.send`
   does.
 * Shares are not part of the same-channel FIFO (§9): a `chat.send` still queued for the channel can

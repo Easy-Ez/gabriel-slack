@@ -17,11 +17,6 @@ All notable changes to the Python SDK are documented here. The format follows
   client's echo, waited for up to `message_timeout` seconds, default 5) and works with
   `chat.update` / `chat.delete`. Scoped views apply the disclosure suffix and refuse attribution
   overrides. `files.upload` is unchanged.
-  - **`ts` may be `None`.** `files.completeUpload` often answers before sharing finishes (empty
-    `shares`), so `ts` usually comes from the echo, and it is not yet confirmed against a live
-    workspace that Slack's echo of a file share carries `client_msg_id`. If it does not, the call
-    waits the full `message_timeout` and returns `ts=None`. Handle a missing `ts`; pass
-    `message_timeout=0` to skip the wait.
   - The approval hook of a scoped view gets action `files.upload` with
     `{"filenames", "channel", "thread_ts", "markdown"}` (no `"filename"`: a hook that checks file
     names should read `"filenames"`).
