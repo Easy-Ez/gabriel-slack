@@ -1,3 +1,4 @@
+import { createPublicKey, verify, type JsonWebKey } from "node:crypto";
 import { EventEmitter } from "node:events";
 import type { RawWsFrame, WebSocketLike } from "../src/core/types.js";
 import { GabrielClient, type GabrielClientOptions } from "../src/client/client.js";
@@ -67,6 +68,30 @@ export interface ApiCall {
   fields: Record<string, string>;
 }
 
+/** Server side of a device-bound session (spec §3.1). */
+export interface FakeBinding {
+  sessionId: string;
+  /** Public half of the key registered with StartSession; `undefined` = bound to a browser key the client lacks. */
+  publicKey: JsonWebKey | undefined;
+  dbd: string;
+  expiresAt: number;
+  /** Lifetime of a renewed cookie. */
+  maxAgeMs: number;
+  challenges: Set<string>;
+  refreshes: number;
+  /** HTTP status the refresh endpoint answers with (200 = accept). */
+  refreshStatus: number;
+}
+
+function cookiesOf(header: string | null | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of (header ?? "").split(";")) {
+    const i = part.indexOf("=");
+    if (i > 0) out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+  }
+  return out;
+}
+
 /** In-memory Slack: Web API, EdgeAPI, cookie exchange and WebSocket gateway. */
 export class FakeSlack {
   readonly sockets: FakeSocket[] = [];
@@ -87,6 +112,68 @@ export class FakeSlack {
   /** HTTP status the upload URL answers with, per upload (1-based); default 200. */
   uploadStatus: (n: number) => number = () => 200;
   postedTs = 1_800_000_000;
+  /** Every new socket gets the gateway's `service not available` error frame (an outage). */
+  gatewayDown = false;
+  /** Device binding of the session; requests then need a valid `dbd` cookie. */
+  binding: FakeBinding | undefined;
+  private challengeSeq = 0;
+
+  /** Binds the session. Returns the bound cookie the client should hold. */
+  bind(publicKey: JsonWebKey | undefined, opts: { ttlMs?: number; maxAgeMs?: number; refreshStatus?: number } = {}): { name: string; value: string; expiresAt: number } {
+    const expiresAt = Date.now() + (opts.ttlMs ?? 1_700_000);
+    this.binding = {
+      sessionId: "1234567890",
+      publicKey,
+      dbd: "dbd-value-0",
+      expiresAt,
+      maxAgeMs: opts.maxAgeMs ?? 1_700_000,
+      challenges: new Set(),
+      refreshes: 0,
+      refreshStatus: opts.refreshStatus ?? 200,
+    };
+    return { name: "dbd", value: this.binding.dbd, expiresAt };
+  }
+
+  /** Whether the Cookie header satisfies the device binding. */
+  private boundOk(cookie: string | null | undefined): boolean {
+    const b = this.binding;
+    if (!b) return true;
+    return cookiesOf(cookie).dbd === b.dbd && Date.now() < b.expiresAt;
+  }
+
+  /** Slack's answer to a request lacking a valid bound cookie: 403, empty body, a challenge only when `dbd` is absent. */
+  private boundRejection(cookie: string | null | undefined): Response {
+    const b = this.binding!;
+    const headers: Record<string, string> = { "content-type": "text/html" };
+    if (cookiesOf(cookie).dbd === undefined) {
+      const challenge = `challenge-${++this.challengeSeq}`;
+      b.challenges.add(challenge);
+      headers["secure-session-challenge"] = `"${challenge}";id="${b.sessionId}"`;
+    }
+    return new Response("", { status: 403, headers });
+  }
+
+  private refresh(init: RequestInit | undefined): Response {
+    const b = this.binding;
+    const h = new Headers(init?.headers);
+    if (!b || h.get("sec-secure-session-id") !== b.sessionId) return new Response("failed", { status: 400 });
+    b.refreshes++;
+    if (b.refreshStatus !== 200) return new Response("failed", { status: b.refreshStatus });
+    const [head, payload, sig] = (h.get("secure-session-response") ?? "").split(".");
+    if (!head || !payload || !sig || !b.publicKey) return new Response("failed", { status: 400 });
+    const { jti } = JSON.parse(Buffer.from(payload, "base64url").toString()) as { jti?: string };
+    const ok =
+      typeof jti === "string" &&
+      b.challenges.delete(jti) &&
+      verify("sha256", Buffer.from(`${head}.${payload}`), { key: createPublicKey({ key: b.publicKey, format: "jwk" }), dsaEncoding: "ieee-p1363" }, Buffer.from(sig, "base64url"));
+    if (!ok) return new Response("failed", { status: 400 });
+    b.dbd = `dbd-value-${b.refreshes}`;
+    b.expiresAt = Date.now() + b.maxAgeMs;
+    const headers = new Headers({ "content-type": "text/html" });
+    headers.append("set-cookie", "x=ignored; Max-Age=900; Path=/; Domain=.slack.test; Secure");
+    headers.append("set-cookie", `dbd=${b.dbd}; Max-Age=${Math.round(b.maxAgeMs / 1000)}; Path=/; Domain=.slack.test; Secure; HttpOnly; SameSite=Lax`);
+    return new Response("", { status: 200, headers });
+  }
 
   constructor() {
     this.channels.set("C0GENERAL01", { id: "C0GENERAL01", name: "general", is_channel: true, is_private: false });
@@ -146,6 +233,12 @@ export class FakeSlack {
         lc: "1",
       });
     }
+    if (url.hostname === "slack.test" && url.pathname === "/dbsc/RefreshSession") return this.refresh(init);
+    const cookie = new Headers(init?.headers).get("cookie");
+    if ((url.hostname === "edgeapi.slack.test" || url.hostname === "test.slack.com") && !this.boundOk(cookie)) {
+      if (url.hostname === "test.slack.com") this.calls.push({ method: url.pathname.replace("/api/", ""), fields: {} });
+      return this.boundRejection(cookie);
+    }
     if (url.hostname === "edgeapi.slack.test") {
       const endpoint = url.pathname.split("/").slice(3).join("/");
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
@@ -194,6 +287,14 @@ export class FakeSlack {
   readonly createWebSocket = (url: string, headers: Record<string, string>): WebSocketLike => {
     const sock = new FakeSocket(url, headers);
     this.sockets.push(sock);
+    if (this.gatewayDown || !this.boundOk(headers.Cookie)) {
+      // The gateway accepts the socket, then rejects a device-bound session without a valid bound cookie.
+      setImmediate(() => {
+        sock.open();
+        sock.deliver({ type: "error", error: { msg: "service not available", code: 500, source: "gatewayserver-test-1" } });
+      });
+      return sock;
+    }
     if (this.autoHello) {
       setImmediate(() => {
         sock.open();

@@ -20,7 +20,7 @@ const ALLOWED_TOKENS = /^xox[a-z]-(test|your|xxx|placeholder|rotated|12345)/i;
 const EMAIL = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 const ALLOWED_EMAIL = /@(example\.(com|org)|anthropic\.com)$/;
 const LOCAL_PATH = /\/(Users|home)\/[A-Za-z0-9._-]+\//g;
-const ID_STOPWORDS = new Set(["CANCELLED", "SUBSCRIBE", "UNSUBSCRIBE", "DISCONNECTED", "CONNECTING", "BACKOFF", "TIMESTAMP"]);
+const ID_STOPWORDS = new Set(["CANCELLED", "SUBSCRIBE", "UNSUBSCRIBE", "DISCONNECTED", "CONNECTING", "BACKOFF", "TIMESTAMP", "SECP256R1"]); // SECP256R1: the P-256 curve class of the `cryptography` package
 
 // Curated public docs: anything else under docs/ is rejected (research notes stay in the private repo).
 const PUBLIC_DOCS = new Set(["docs/README.md", "docs/architecture.md", "docs/zh-CN/guide.md"]);

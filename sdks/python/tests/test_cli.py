@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import stat
+import time
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,7 @@ from gabriel.cli.session_store import (
     parse_curl_for_cookie,
     save_session,
 )
+from gabriel.core.dbsc import BoundCookie, DeviceBoundSession, generate_session_key
 from gabriel.core.sign_in import SignInResult
 from gabriel.errors import GabrielError
 
@@ -89,7 +92,14 @@ def test_help_and_unknown_commands(capsys: pytest.CaptureFixture[str]) -> None:
 def _fake_exchange_client(monkeypatch: pytest.MonkeyPatch) -> None:
     team = {"id": "T0123456789", "name": "Your Workspace", "domain": "your-workspace"}
     team |= {"token": "xoxc-test-token-1", "user_id": "U0ALICE0001"}
-    transport = httpx.MockTransport(lambda _request: httpx.Response(200, json={"teams": {"T0123456789": team}}))
+    team |= {"url": "https://your-workspace.slack.com/"}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/api/auth.test"):
+            return httpx.Response(200, json={"ok": True, "team_id": "T0123456789", "user_id": "U0ALICE0001"})
+        return httpx.Response(200, json={"teams": {"T0123456789": team}})
+
+    transport = httpx.MockTransport(respond)
     real_client = httpx.AsyncClient
     monkeypatch.setattr(cli_main.httpx, "AsyncClient", lambda **kw: real_client(transport=transport, **kw))
 
@@ -136,3 +146,60 @@ def test_login_saves_nothing_when_sign_in_fails(
     assert main(["auth", "login"]) == 1
     assert load_session() is None
     assert "SIGN_IN_TIMEOUT" in capsys.readouterr().err
+
+
+def test_login_saves_the_device_bound_session_and_reports_it_without_secrets(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    private_key = generate_session_key()
+    binding = DeviceBoundSession(
+        cookies=[
+            BoundCookie(name="dbd", value="bound-cookie-secret", expires_at=int(time.time() * 1000) + 25 * 60_000)
+        ],
+        session_id="1234567890",
+        refresh_url="https://slack.com/dbsc/RefreshSession",
+        private_key=private_key,
+    )
+
+    async def fake_sign_in(**kwargs: Any) -> SignInResult:
+        return SignInResult(
+            cookie_d="xoxd-test-cookie-value", workspaces=[], device_binding="bound", device_bound_session=binding
+        )
+
+    monkeypatch.setattr(cli_main, "sign_in_with_browser", fake_sign_in)
+    _fake_exchange_client(monkeypatch)
+    assert main(["auth", "login", "your-workspace"]) == 0
+
+    stored = load_session()
+    assert stored is not None and stored.device_bound_session == binding
+    # The file shape is shared with the Node CLI (camelCase keys).
+    raw = json.loads((config_dir / "auth.json").read_text())
+    assert raw["deviceBoundSession"]["sessionId"] == "1234567890"
+    assert raw["deviceBoundSession"]["cookies"][0]["name"] == "dbd"
+    assert raw["deviceBoundSession"]["privateKey"]["d"] == private_key["d"]
+    loaded = load_session_cookie()
+    assert loaded is not None and loaded.device_bound_session == binding
+    out = capsys.readouterr()
+    assert "Device-bound session: renewed automatically by the SDK" in out.out
+    assert "Web API check (your-workspace): ok" in out.out
+    for text in (out.out, out.err):
+        assert "bound-cookie-secret" not in text
+        assert private_key["d"] not in text
+
+
+def test_login_passes_no_device_binding_and_chrome_args(
+    config_dir: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def fake_sign_in(**kwargs: Any) -> SignInResult:
+        calls.append(kwargs)
+        return SignInResult(cookie_d="xoxd-test-cookie-value", workspaces=[], device_binding="declined")
+
+    monkeypatch.setattr(cli_main, "sign_in_with_browser", fake_sign_in)
+    monkeypatch.setenv("GABRIEL_CHROME_ARGS", "--proxy-server=http://proxy.example:8080")
+    _fake_exchange_client(monkeypatch)
+    assert main(["auth", "login", "--no-device-binding"]) == 0
+    assert calls[0]["device_binding"] is False
+    assert calls[0]["browser_args"] == ["--proxy-server=http://proxy.example:8080"]
+    assert calls[0]["workspace"] is None

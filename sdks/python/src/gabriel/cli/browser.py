@@ -17,8 +17,10 @@ from urllib.parse import unquote
 import httpx
 
 from ..core.auth import AuthDeps, exchange_cookie
+from ..core.dbsc import BoundCookie, DeviceBoundSession
 from ..core.metadata import DEFAULT_CLIENT_METADATA, DEFAULT_ENDPOINTS
 from ..errors import GabrielError
+from .session_store import SessionCookie
 
 _SLACK_DOMAIN = re.compile(r"(^|\.)slack\.com$")
 
@@ -62,8 +64,26 @@ def _deps(http: httpx.AsyncClient) -> AuthDeps:
     return AuthDeps(http_client=http, metadata=DEFAULT_CLIENT_METADATA, endpoints=DEFAULT_ENDPOINTS)
 
 
-async def extract_from_debug_chrome(port: int) -> str:
+def _find_bound_cookie(cookies: Any) -> BoundCookie | None:
+    for c in cookies if isinstance(cookies, list) else []:
+        if not isinstance(c, dict) or c.get("name") != "dbd":
+            continue
+        domain = str(c.get("domain", "")).lstrip(".")
+        value = c.get("value")
+        if _SLACK_DOMAIN.search(domain) and isinstance(value, str) and value:
+            exp = c.get("expires")
+            expires_at = (
+                int(exp * 1000) if isinstance(exp, int | float) and not isinstance(exp, bool) and exp > 0 else None
+            )
+            return BoundCookie(name="dbd", value=value, expires_at=expires_at)
+    return None
+
+
+async def extract_from_debug_chrome(port: int) -> SessionCookie:
     """Reads the ``.slack.com`` ``d`` cookie from a Chrome started with a remote debugging port.
+
+    Also returns the bound ``dbd`` cookie when the browser bound the session (spec §3.1). The
+    browser keeps that binding's key, so the imported ``dbd`` works until it expires.
 
     Start Chrome like this first, sign in, then run ``gabriel auth extract``::
 
@@ -92,4 +112,7 @@ async def extract_from_debug_chrome(port: int) -> str:
             )
         # Verify the cookie is live before handing it back.
         await exchange_cookie(_deps(http), cookie)
-        return cookie
+        bound = _find_bound_cookie(result.get("cookies"))
+        return SessionCookie(
+            cookie_d=cookie, device_bound_session=DeviceBoundSession(cookies=[bound]) if bound else None
+        )

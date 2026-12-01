@@ -11,6 +11,7 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
   [/xox[a-z]-[A-Za-z0-9%\-_.]+/g, "xox?-[REDACTED]"],
   [/(\b(?:token|frt)=)[^&\s"']+/g, "$1[REDACTED]"],
   [/(\bd=)[^;\s"']+/g, "$1[REDACTED]"],
+  [/(\bdbd=)[^;\s"']+/g, "$1[REDACTED]"],
   [/(Bearer\s+)[^\s"']+/gi, "$1[REDACTED]"],
 ];
 

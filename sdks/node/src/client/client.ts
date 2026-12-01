@@ -214,10 +214,16 @@ export class GabrielClient {
 
   /** Recommended entry point: only the session cookie is required. */
   static fromCookie(opts: AuthOptions & Omit<GabrielClientOptions, "auth">): GabrielClient {
-    const { cookieD, token, workspace, allowedTeams, ...rest } = opts;
+    const { cookieD, token, workspace, allowedTeams, deviceBoundSession, ...rest } = opts;
     return new GabrielClient({
       ...rest,
-      auth: { cookieD, ...(token ? { token } : {}), ...(workspace ? { workspace } : {}), ...(allowedTeams ? { allowedTeams } : {}) },
+      auth: {
+        cookieD,
+        ...(token ? { token } : {}),
+        ...(workspace ? { workspace } : {}),
+        ...(allowedTeams ? { allowedTeams } : {}),
+        ...(deviceBoundSession ? { deviceBoundSession } : {}),
+      },
     });
   }
 

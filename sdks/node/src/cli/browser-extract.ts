@@ -2,6 +2,7 @@ import WebSocket from "ws";
 import { exchangeCookie } from "../core/auth.js";
 import { DEFAULT_CLIENT_METADATA, DEFAULT_ENDPOINTS } from "../core/metadata.js";
 import { GabrielError } from "../errors.js";
+import type { SessionCredentials } from "./session-store.js";
 
 /**
  * Reads the `.slack.com` `d` cookie from a Chrome you started with a remote
@@ -38,7 +39,11 @@ function cdpCall(ws: WebSocket, id: number, method: string): Promise<Record<stri
   });
 }
 
-export async function extractFromDebugChrome(port: number): Promise<string> {
+/**
+ * Returns `d`, plus the bound `dbd` cookie when the browser bound the session (spec §3.1).
+ * The browser keeps that binding's key, so the imported `dbd` works until it expires.
+ */
+export async function extractFromDebugChrome(port: number): Promise<SessionCredentials> {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new GabrielError("INVALID_ARGUMENT", "debug port must be 1–65535");
   let wsUrl: string;
   try {
@@ -57,12 +62,15 @@ export async function extractFromDebugChrome(port: number): Promise<string> {
       ws.once("open", () => resolve());
       ws.once("error", reject);
     });
-    const { cookies } = (await cdpCall(ws, 1, "Storage.getCookies")) as { cookies?: Array<{ name: string; domain: string; value: string }> };
+    const { cookies } = (await cdpCall(ws, 1, "Storage.getCookies")) as { cookies?: Array<{ name: string; domain: string; value: string; expires?: number }> };
     const d = cookies?.find((c) => c.name === "d" && /(^|\.)slack\.com$/.test(c.domain.replace(/^\./, "")) && decodeURIComponent(c.value).startsWith("xoxd-"));
     if (!d) throw new GabrielError("INVALID_STATE", "no signed-in `.slack.com` session cookie found in that Chrome; sign in to Slack there first");
     // Verify the cookie is live before handing it back.
     await exchangeCookie({ fetch, metadata: { ...DEFAULT_CLIENT_METADATA }, endpoints: { ...DEFAULT_ENDPOINTS } }, d.value);
-    return d.value;
+    const dbd = cookies?.find((c) => c.name === "dbd" && c.value && /(^|\.)slack\.com$/.test(c.domain.replace(/^\./, "")));
+    if (!dbd) return { cookieD: d.value };
+    const expiresAt = typeof dbd.expires === "number" && dbd.expires > 0 ? Math.round(dbd.expires * 1000) : undefined;
+    return { cookieD: d.value, deviceBoundSession: { cookies: [{ name: "dbd", value: dbd.value, ...(expiresAt ? { expiresAt } : {}) }] } };
   } finally {
     ws.close();
   }

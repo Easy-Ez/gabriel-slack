@@ -30,7 +30,10 @@ async def main() -> None:
     if session is None:
         sys.exit("Set GABRIEL_COOKIE_D or run `gabriel auth parse-curl --save` first.")
     client = GabrielClient.from_cookie(
-        cookie_d=session.cookie_d, workspace=session.workspace, logger=console_logger("info")
+        cookie_d=session.cookie_d,
+        workspace=session.workspace,
+        device_bound_session=session.device_bound_session,
+        logger=console_logger("info"),
     )
 
     @client.on_message(mentions_me=True)

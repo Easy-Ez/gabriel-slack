@@ -535,7 +535,8 @@ class ConnectionGapEvent(BaseEvent):
 class AuthRefreshedEvent(BaseEvent):
     TYPE: ClassVar[str] = "auth.refreshed"
     team_id: str
-    trigger: Literal["invalid_auth", "token_expired"]
+    #: ``device_bound_session``: the bound cookie of a device-bound session was renewed (spec §3.1).
+    trigger: Literal["invalid_auth", "token_expired", "device_bound_session"]
     #: Unix epoch milliseconds (schema unit).
     refreshed_at: int
 

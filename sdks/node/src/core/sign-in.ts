@@ -6,6 +6,7 @@ import WebSocket from "ws";
 import { cancelledError, GabrielError } from "../errors.js";
 import { anySignal, sleep, withTimeout } from "../util/async.js";
 import { exchangeCookie, findTeam, type AuthTeam } from "./auth.js";
+import { parseRegistration, REGISTRATION_HEADERS, startSession, type DeviceBoundSession, type RegistrationRequest } from "./dbsc.js";
 import { DEFAULT_CLIENT_METADATA, DEFAULT_ENDPOINTS, type ClientMetadata, type Endpoints } from "./metadata.js";
 import type { FetchLike } from "./types.js";
 
@@ -29,14 +30,32 @@ export interface SignInOptions {
   signal?: AbortSignal;
   /** Absolute path of a Chrome / Chromium executable. Default: the first one found in the usual install locations. */
   browserPath?: string;
+  /** Extra browser flags, e.g. `--proxy-server=…`. Each must start with `--`; profile and DevTools flags are reserved. */
+  browserArgs?: string[];
   /** Progress callback. The only output of the sign-in; exceptions it throws are ignored. */
   onStatus?: (status: SignInStatus) => void;
+  /**
+   * When Slack asks to bind the new session to the device (DBSC, spec §3.1), register a key
+   * held by this SDK so the session can be renewed without a browser. Default `true`; `false`
+   * leaves the session unbound.
+   */
+  deviceBinding?: boolean;
 }
+
+/**
+ * Outcome of the device-binding step: `bound` (`deviceBoundSession` is set), `not_requested`
+ * (Slack did not ask), `declined` (`deviceBinding: false`) or `failed` (Slack refused the
+ * registration; the session stays unbound and works with `d` alone).
+ */
+export type DeviceBindingOutcome = "bound" | "not_requested" | "declined" | "failed";
 
 export interface SignInResult {
   /** The `.slack.com` `d` session cookie (`xoxd-…`). Treat it like a password. */
   cookieD: string;
   workspaces: WorkspaceInfo[];
+  /** Device-bound session state to pass as `auth.deviceBoundSession`. Secret (holds the signing key). */
+  deviceBoundSession?: DeviceBoundSession;
+  deviceBinding: DeviceBindingOutcome;
 }
 
 /** Minimal child-process surface of the sign-in window (matches `ChildProcess`). */
@@ -79,6 +98,8 @@ export interface SignInDeps {
   launchTimeoutMs: number;
   /** How long to wait for the browser to exit after SIGTERM before SIGKILL. */
   exitWaitMs: number;
+  /** How long to wait for Slack's device-binding request after the cookie verifies. */
+  registrationGraceMs: number;
 }
 
 const CHROME_CANDIDATES = [
@@ -91,6 +112,9 @@ const CHROME_CANDIDATES = [
 ];
 
 const DEFAULT_SIGN_IN_URL = "https://slack.com/signin";
+/** Chrome features that would bind the session to the browser's own key. */
+const BROWSER_DBSC_FEATURES = "DeviceBoundSessions,DeviceBoundSessionCredentialsMac";
+
 const CDP_CALL_TIMEOUT_MS = 10_000;
 const EXCHANGE_TIMEOUT_MS = 15_000;
 
@@ -117,6 +141,7 @@ function defaultSignInDeps(): SignInDeps {
     rejectedGraceMs: 30_000,
     launchTimeoutMs: 15_000,
     exitWaitMs: 3000,
+    registrationGraceMs: 1_500,
   };
 }
 
@@ -216,9 +241,11 @@ function connectDevTools(deps: SignInDeps, url: string): { socket: CdpSocket; op
   return { socket, opened };
 }
 
-function cdpClient(socket: CdpSocket): (method: string) => Promise<Record<string, unknown>> {
+type CdpCall = (method: string, params?: Record<string, unknown>, sessionId?: string) => Promise<Record<string, unknown>>;
+
+function cdpClient(socket: CdpSocket): CdpCall {
   let seq = 0;
-  return (method) =>
+  return (method, params, sessionId) =>
     new Promise((resolve, reject) => {
       const id = ++seq;
       const timer = setTimeout(() => {
@@ -239,8 +266,45 @@ function cdpClient(socket: CdpSocket): (method: string) => Promise<Record<string
         else resolve(msg.result ?? {});
       };
       socket.on("message", onMessage);
-      socket.send(JSON.stringify({ id, method }));
+      socket.send(JSON.stringify({ id, method, ...(params ? { params } : {}), ...(sessionId ? { sessionId } : {}) }));
     });
+}
+
+/** Registration requests Slack attaches to sign-in responses, captured over DevTools. */
+function watchRegistrations(socket: CdpSocket, cdp: CdpCall, isSlackUrl: (url: string) => boolean): { latest(): RegistrationRequest | undefined; stop(): void } {
+  let latest: RegistrationRequest | undefined;
+  const onMessage = (raw: unknown) => {
+    let msg: { method?: string; params?: { sessionId?: string; headers?: Record<string, unknown> } };
+    try {
+      msg = JSON.parse(String(raw)) as typeof msg;
+    } catch {
+      return;
+    }
+    if (msg.method === "Target.attachedToTarget" && typeof msg.params?.sessionId === "string") {
+      cdp("Network.enable", {}, msg.params.sessionId).catch(() => undefined);
+      return;
+    }
+    if (msg.method !== "Network.responseReceivedExtraInfo") return;
+    for (const [name, value] of Object.entries(msg.params?.headers ?? {})) {
+      if (!(REGISTRATION_HEADERS as readonly string[]).includes(name.toLowerCase()) || typeof value !== "string") continue;
+      for (const line of value.split("\n")) {
+        for (const reg of parseRegistration(line, "https://slack.com/")) if (isSlackUrl(reg.url)) latest = reg;
+      }
+    }
+  };
+  socket.on("message", onMessage);
+  return { latest: () => latest, stop: () => socket.off("message", onMessage) };
+}
+
+/** All `.slack.com` cookies of the sign-in window, by name. */
+function slackCookies(cookies: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!Array.isArray(cookies)) return out;
+  for (const c of cookies as Array<{ name?: unknown; domain?: unknown; value?: unknown }>) {
+    if (typeof c.name !== "string" || typeof c.value !== "string" || typeof c.domain !== "string") continue;
+    if (/(^|\.)slack\.com$/.test(c.domain.replace(/^\./, ""))) out[c.name] = c.value;
+  }
+  return out;
 }
 
 function sessionCookie(cookies: unknown): string | undefined {
@@ -271,6 +335,10 @@ export async function signInWithBrowserWith(deps: SignInDeps, opts: SignInOption
   }
   if (opts.signal?.aborted) throw cancelledError(opts.signal.reason);
   const browser = resolveBrowser(opts.browserPath, deps.fs.exists);
+  const extraArgs = opts.browserArgs ?? [];
+  if (!Array.isArray(extraArgs) || extraArgs.some((a) => typeof a !== "string" || !/^--[a-z0-9-]+(=.*)?$/i.test(a) || /^--(user-data-dir|remote-debugging|app)\b/i.test(a))) {
+    throw new GabrielError("INVALID_ARGUMENT", "browserArgs: each entry must be a `--flag` or `--flag=value`; --user-data-dir, --remote-debugging-* and --app are reserved");
+  }
 
   let lastStatus: SignInStatus | undefined;
   const report = (status: SignInStatus) => {
@@ -307,6 +375,7 @@ export async function signInWithBrowserWith(deps: SignInDeps, opts: SignInOption
   let exited = false;
   let socket: CdpSocket | undefined;
   let result: SignInResult | undefined;
+  let stopWatching: (() => void) | undefined;
   try {
     report("opening");
     const loginUrl = await guard(signInUrl(deps, opts.workspace, stop.signal));
@@ -316,6 +385,9 @@ export async function signInWithBrowserWith(deps: SignInDeps, opts: SignInOption
       `--user-data-dir=${profile}`,
       "--no-first-run",
       "--no-default-browser-check",
+      // The SDK, not the browser, answers Slack's device-binding request (spec §3.1).
+      `--disable-features=${BROWSER_DBSC_FEATURES}`,
+      ...extraArgs,
       `--app=${loginUrl}`,
     ]);
     proc.on("exit", () => {
@@ -337,6 +409,20 @@ export async function signInWithBrowserWith(deps: SignInDeps, opts: SignInOption
     await guard(conn.opened);
     socket.once("close", () => fail(windowClosed()));
     const cdp = cdpClient(socket);
+    const slackHosts = [deps.endpoints.publicApiBase, deps.endpoints.authUrl].map((u) => new URL(u).hostname);
+    // Registration requests carry the session cookies, so only https Slack hosts qualify.
+    const registrations = watchRegistrations(socket, cdp, (u) => {
+      const url = new URL(u);
+      return url.protocol === "https:" && (/(^|\.)slack\.com$/i.test(url.hostname) || slackHosts.includes(url.hostname));
+    });
+    stopWatching = registrations.stop;
+    await guard(cdp("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }));
+    const { targetInfos: initialTargets } = await guard(cdp("Target.getTargets"));
+    for (const t of Array.isArray(initialTargets) ? (initialTargets as Array<{ type?: unknown; targetId?: unknown }>) : []) {
+      if ((t.type !== "page" && t.type !== "app") || typeof t.targetId !== "string") continue;
+      const { sessionId } = await guard(cdp("Target.attachToTarget", { targetId: t.targetId, flatten: true }));
+      if (typeof sessionId === "string") await guard(cdp("Network.enable", {}, sessionId));
+    }
 
     report("waiting");
     let sawWindow = false;
@@ -353,7 +439,31 @@ export async function signInWithBrowserWith(deps: SignInDeps, opts: SignInOption
         report("verifying");
         try {
           const { teams } = await guard(exchangeCookie(deps, cookieD, anySignal(stop.signal, AbortSignal.timeout(EXCHANGE_TIMEOUT_MS))));
-          result = { cookieD, workspaces: teams.map(toWorkspaceInfo) };
+          const workspaces = teams.map(toWorkspaceInfo);
+          if (opts.deviceBinding === false) {
+            result = { cookieD, workspaces, deviceBinding: "declined" };
+            break;
+          }
+          let reg = registrations.latest();
+          for (let waited = 0; !reg && waited < deps.registrationGraceMs; waited += 100) {
+            await sleep(100, stop.signal);
+            reg = registrations.latest();
+          }
+          if (!reg) {
+            result = { cookieD, workspaces, deviceBinding: "not_requested" };
+            break;
+          }
+          const { cookies: latestCookies } = await guard(cdp("Storage.getCookies"));
+          try {
+            const deviceBoundSession = await guard(
+              startSession({ fetch: deps.fetch, userAgent: deps.metadata.userAgent }, reg, { ...slackCookies(latestCookies), d: cookieD }, anySignal(stop.signal, AbortSignal.timeout(EXCHANGE_TIMEOUT_MS))),
+            );
+            result = { cookieD, workspaces, deviceBoundSession, deviceBinding: "bound" };
+          } catch (err) {
+            if (stop.signal.aborted) throw stop.signal.reason;
+            // Slack keeps a session whose registration failed unbound; it works with `d` alone.
+            result = { cookieD, workspaces, deviceBinding: "failed" };
+          }
           break;
         } catch (err) {
           if (stop.signal.aborted) throw stop.signal.reason;
@@ -377,6 +487,7 @@ export async function signInWithBrowserWith(deps: SignInDeps, opts: SignInOption
     throw new GabrielError("INVALID_STATE", "browser sign-in failed", { cause: err });
   } finally {
     closing = true;
+    stopWatching?.();
     clearTimeout(timer);
     opts.signal?.removeEventListener("abort", onAbort);
     await closeWindow(deps, proc, () => exited, socket);

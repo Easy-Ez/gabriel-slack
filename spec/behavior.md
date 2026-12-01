@@ -23,7 +23,9 @@ sandboxing available by default (§8, §9).
 
 1. The `d` cookie is the only required credential. The SDK MUST derive the workspace
    token, team ID, domain and user ID with `GET https://app.slack.com/auth?app=client&response_type=json`
-   sending only `Cookie: d=…` and a current browser `User-Agent`.
+   sending only `Cookie: d=…` and a current browser `User-Agent`. A device-bound session
+   (§3.1) additionally needs its bound cookie on every Web API, EdgeAPI and WebSocket request;
+   the exchange itself does not check it.
 2. When the session spans several workspaces the caller selects one (`workspace` =
    domain or team ID). An optional `allowedTeams` list MUST be enforced before connecting.
 3. Auth state machine: `VALID → REFRESHING → VALID | AUTH_DEAD`.
@@ -37,6 +39,52 @@ sandboxing available by default (§8, §9).
 4. Events, logs and errors MUST NOT contain token, cookie or reconnect-ticket values.
    Redacted form: prefix + `...[REDACTED, len=N]`.
 5. SDKs MUST NOT offer a hook that hands refreshed tokens to application code.
+
+### 3.1 Device-bound sessions (DBSC)
+
+Since 2026-11-16 Slack binds new web sessions to the signing device with Device Bound Session
+Credentials (W3C draft). Binding is opt-in by the client: a session whose registration is not
+answered, or fails, stays an ordinary session that works with `d` alone. SDKs MUST support both.
+
+1. **Registration.** The signed-in response carries
+   `Secure-Session-Registration: (ES256 RS256); path="https%3A%2F%2Fslack.com%2Fdbsc%2FStartSession"; challenge="…"`
+   (the path may be URL-encoded). To bind, the client generates a P-256 key and sends
+   `POST {path}` with the session cookies, `Origin` of that URL and
+   `Secure-Session-Response: <JWT>` — header `{"alg":"ES256","typ":"dbsc+jwt","jwk":{public key}}`,
+   payload `{"jti": challenge}` (plus `authorization` when the registration carried one). Slack
+   answers `200` with `{"session_identifier","refresh_url":"/dbsc/RefreshSession","scope",
+   "credentials":[{"type":"cookie","name":"dbd",…}]}` and sets the bound cookie `dbd`
+   (Domain `.slack.com`, HttpOnly, about 25–30 min). Any other answer (observed: `400`) leaves the
+   session unbound.
+2. **Browser sign-in.** A sign-in helper that drives a browser MUST keep the browser from binding
+   the session with its own key (which the SDK could never use) and MAY register a key it holds
+   itself. Registration MUST only be sent to https Slack hosts.
+3. **Requests.** A bound session sends `Cookie: d=…; dbd=…` (the bound cookies that have not
+   expired). Without a valid `dbd`:
+   * Web API / EdgeAPI answer **403** with an empty `text/html` body. When `dbd` is absent the
+     response carries `Secure-Session-Challenge: "<challenge>";id="<session_identifier>"`; with an
+     expired or replaced `dbd` it carries no challenge.
+   * The WebSocket handshake succeeds, then the gateway sends
+     `{"type":"error","error":{"msg":"service not available","code":500}}` instead of `hello`.
+4. **Refresh.** `POST {refresh_url}` (resolved against the registration URL) with
+   `Sec-Secure-Session-Id: <session_identifier>`, the cookies, and
+   `Secure-Session-Response: <JWT>` (as above, without `jwk`) signed over a challenge. A challenge
+   is obtained from any request sent without `dbd` (the SDK uses `auth.test`). `200` sets a new
+   `dbd`; its lifetime is not reset to a fixed value, so renewals MUST be timed from the cookie's
+   own `Max-Age` / `Expires`. Without a challenge the endpoint answers `400`.
+5. **SDK behavior.**
+   * Renew the bound cookie before it expires (reference: 3 min ahead) and before opening a
+     WebSocket when it is about to expire.
+   * A 403 on a bound session, or any 403 carrying `Secure-Session-Challenge`, triggers one
+     renewal (singleflight, as for token refreshes in §3) and one replay. A WebSocket `service not available` before
+     `hello` triggers a check with `auth.test`: a 403 means the binding is the cause.
+   * Successful renewals emit `auth.refreshed` with `trigger: "device_bound_session"`.
+   * Enter `AUTH_DEAD` (reasons in `auth.dead`): `device_bound_elsewhere` — Slack demands a bound
+     cookie for a session the SDK holds no binding for (bound by a browser);
+     `device_bound_session_expired` — a binding imported from a browser (cookies, no key) expired;
+     `device_bound_refresh_rejected` — the refresh endpoint refused (4xx). A 5xx or network failure
+     is transient: the state stays `VALID` and the next request retries.
+   * The signing key, `dbd` and `session_identifier` are secrets (§3, item 4).
 
 ## 4. HTTP
 
@@ -57,13 +105,15 @@ sandboxing available by default (§8, §9).
   body size; never the body itself.
 * Multipart encoding normalizes line breaks to CRLF; length budgets count `\n` as 2.
 * Session credentials MUST only be sent to `https` Slack hosts.
+* HTTP 403 on a device-bound session: §3.1.
 
 ## 5. WebSocket
 
 ### 5.1 Handshake
 
 `wss://wss-primary.slack.com/?token=…&sync_desync=1&slack_client=desktop&start_args=…&no_query_on_subscribe=1&flannel=3&lazy_channels=1&gateway_server={teamId}-1&batch_presence_aware=1`
-with headers `Cookie: d=…`, `Origin: https://app.slack.com`, `User-Agent: <browser>`.
+with headers `Cookie: d=…` (plus the bound cookie of a device-bound session, §3.1),
+`Origin: https://app.slack.com`, `User-Agent: <browser>`.
 
 ### 5.2 State machine
 
@@ -85,7 +135,9 @@ any → BACKOFF → DISCONNECTED            any → CREDENTIAL_REFRESH → DISCO
 * `goodbye`: close with code **4104** and reconnect immediately.
 * Error frames: `Socket URL has expired` / `Subscription failure from the CS` discard the
   ticket; `invalid_auth` triggers a credential refresh; `rate_limited`, `ratelimited`,
-  `backend_overloaded`, `unknown` delay the next attempt by `retry_after` (default 30 s).
+  `backend_overloaded`, `unknown` delay the next attempt by `retry_after` (default 30 s);
+  `service not available` before `hello` is checked against the device binding (§3.1) and
+  otherwise treated as an outage (backoff).
 * Backoff: full jitter, base **1 s**, cap **60 s**, reset after reaching READY.
 * `hello.fast_reconnect === true` means the gateway replays frames missed while
   disconnected (measured up to 150 s). Cold connections replay nothing. **Neither keeps

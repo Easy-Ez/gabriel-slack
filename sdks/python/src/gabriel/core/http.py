@@ -28,6 +28,7 @@ from ..errors import (
 from ..util.aio import AbortSignal, full_jitter_delay, race_signal, sleep
 from ..util.logger import Logger, silent_logger
 from .auth import AuthManager, WorkspaceSession
+from .dbsc import challenge_from
 from .metadata import ClientMetadata, Endpoints
 from .types import MetricsSink, RequestOpts, noop_metrics
 
@@ -222,7 +223,9 @@ class HttpEngine:
     - retries by idempotency class (reads, ``client_msg_id`` writes, overwrite writes);
     - every failed attempt is recorded (outcome, duration, transport error) and carried by the
       error raised once retries are exhausted;
-    - transparent token refresh + single replay on ``invalid_auth``.
+    - transparent token refresh + single replay on ``invalid_auth``;
+    - device-bound sessions: the bound cookie is renewed and the request replayed once when
+      Slack answers 403 for it (spec §3.1).
     """
 
     def __init__(
@@ -349,7 +352,7 @@ class HttpEngine:
 
     def _headers(self, session: WorkspaceSession) -> dict[str, str]:
         return {
-            "Cookie": f"d={session.cookie_d}",
+            "Cookie": self._auth.cookie_header(),
             "Origin": self._metadata.origin,
             "User-Agent": self._metadata.user_agent,
         }
@@ -372,6 +375,7 @@ class HttpEngine:
         signal = opts.signal
         attempt = 0
         auth_replayed = False
+        binding_replayed = False
         attempts: list[RequestAttempt] = opts.attempts if opts.attempts is not None else []
 
         def record(outcome: AttemptOutcome, started_at: float, detail: str | None = None) -> None:
@@ -385,6 +389,7 @@ class HttpEngine:
                 raise cancelled_error(signal.reason)
             await self._wait_cooldown(bucket, signal)
             session = self._auth.current()
+            binding_version = self._auth.binding_version
             built = build(session)
             if not is_trusted_host(built.url, self._endpoints):
                 raise GabrielError("INVALID_ARGUMENT", f"refusing to send session credentials to {_host(built.url)}")
@@ -434,6 +439,14 @@ class HttpEngine:
                     raw_slack_error="ratelimited",
                     attempts=attempts,
                 )
+            if resp.status_code == 403 and not binding_replayed:
+                # A device-bound session whose bound cookie is missing or expired (spec §3.1).
+                challenge = challenge_from(resp.headers)
+                if challenge is not None or self._auth.device_bound:
+                    binding_replayed = True
+                    record("slack_error", started, "HTTP 403 device-bound session")
+                    await self._auth.refresh_binding(challenge, binding_version)
+                    continue
             if resp.status_code >= 500:
                 record("server_error", started, f"HTTP {resp.status_code}")
                 if safe and attempt < self._max_retries:

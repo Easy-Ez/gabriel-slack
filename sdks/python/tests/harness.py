@@ -8,15 +8,21 @@ async :data:`~gabriel.core.types.WebSocketFactory` returning :class:`FakeSocket`
 from __future__ import annotations
 
 import asyncio
+import base64
 import inspect
 import json
 import re
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import parse_qsl
 
 import httpx
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
 from gabriel.core.auth import AuthOptions
 from gabriel.core.metadata import Endpoints
@@ -159,6 +165,55 @@ class FileBody:
     content_type: str
 
 
+@dataclass(slots=True)
+class FakeBinding:
+    """Server side of a device-bound session (spec §3.1)."""
+
+    session_id: str
+    #: Public JWK registered with StartSession; ``None`` = bound to a browser key the client lacks.
+    public_key: dict[str, str] | None
+    dbd: str
+    #: Epoch ms.
+    expires_at: int
+    #: Lifetime of a renewed cookie, ms.
+    max_age_ms: int
+    #: HTTP status the refresh endpoint answers with (200 = accept).
+    refresh_status: int = 200
+    refreshes: int = 0
+    challenges: set[str] = field(default_factory=set)
+
+
+def _b64u_decode(data: str) -> bytes:
+    return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
+
+
+def verify_es256(public_jwk: dict[str, str], signing_input: str, signature: str) -> bool:
+    """Verifies a raw r||s ES256 signature with a public P-256 JWK."""
+    x = int.from_bytes(_b64u_decode(public_jwk["x"]), "big")
+    y = int.from_bytes(_b64u_decode(public_jwk["y"]), "big")
+    key = ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key()
+    raw = _b64u_decode(signature)
+    der = encode_dss_signature(int.from_bytes(raw[:32], "big"), int.from_bytes(raw[32:], "big"))
+    try:
+        key.verify(der, signing_input.encode("ascii"), ec.ECDSA(hashes.SHA256()))
+    except InvalidSignature:
+        return False
+    return True
+
+
+def cookies_of(header: str | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for part in (header or "").split(";"):
+        k, sep, v = part.partition("=")
+        if sep and k.strip():
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
 def json_response(body: Any, status: int = 200, headers: dict[str, str] | None = None) -> httpx.Response:
     return httpx.Response(status, json=body, headers=headers)
 
@@ -214,6 +269,11 @@ class FakeSlack:
         self.posted_ts = 1_800_000_000
         self._api: dict[str, ApiHandler] = {}
         self._api_counts: dict[str, int] = {}
+        #: Every new socket gets the gateway's ``service not available`` error frame (an outage).
+        self.gateway_down = False
+        #: Device binding of the session; requests then need a valid ``dbd`` cookie.
+        self.binding: FakeBinding | None = None
+        self._challenge_seq = 0
         self.channels["C0GENERAL01"] = {"id": "C0GENERAL01", "name": "general", "is_channel": True, "is_private": False}
         self.users[SELF] = {"id": SELF, "name": "me", "team_id": TEAM, "profile": {"display_name": "Me"}}
         self.users["U0ALICE0001"] = {
@@ -250,6 +310,75 @@ class FakeSlack:
         if f.get("blocks"):
             message["blocks"] = json.loads(f["blocks"])
         return {"ok": True, "channel": f.get("channel"), "ts": ts, "message": message}
+
+    def bind(
+        self,
+        public_key: dict[str, str] | None,
+        *,
+        ttl_ms: int = 1_700_000,
+        max_age_ms: int = 1_700_000,
+        refresh_status: int = 200,
+    ) -> tuple[str, str, int]:
+        """Binds the session. Returns the bound cookie ``(name, value, expires_at)`` the client should hold."""
+        expires_at = _now_ms() + ttl_ms
+        self.binding = FakeBinding(
+            session_id="1234567890",
+            public_key=public_key,
+            dbd="dbd-value-0",
+            expires_at=expires_at,
+            max_age_ms=max_age_ms,
+            refresh_status=refresh_status,
+        )
+        return ("dbd", self.binding.dbd, expires_at)
+
+    def _bound_ok(self, cookie: str | None) -> bool:
+        b = self.binding
+        if b is None:
+            return True
+        return cookies_of(cookie).get("dbd") == b.dbd and _now_ms() < b.expires_at
+
+    def _bound_rejection(self, cookie: str | None) -> httpx.Response:
+        """403, empty body, a challenge only when ``dbd`` is absent."""
+        b = self.binding
+        assert b is not None
+        headers = {"content-type": "text/html"}
+        if "dbd" not in cookies_of(cookie):
+            self._challenge_seq += 1
+            challenge = f"challenge-{self._challenge_seq}"
+            b.challenges.add(challenge)
+            headers["secure-session-challenge"] = f'"{challenge}";id="{b.session_id}"'
+        return httpx.Response(403, headers=headers, content=b"")
+
+    def _refresh(self, request: httpx.Request) -> httpx.Response:
+        b = self.binding
+        if b is None or request.headers.get("sec-secure-session-id") != b.session_id:
+            return httpx.Response(400, text="failed")
+        b.refreshes += 1
+        if b.refresh_status != 200:
+            return httpx.Response(b.refresh_status, text="failed")
+        parts = (request.headers.get("secure-session-response") or "").split(".")
+        if len(parts) != 3 or b.public_key is None:
+            return httpx.Response(400, text="failed")
+        jti = json.loads(_b64u_decode(parts[1])).get("jti")
+        if not isinstance(jti, str) or jti not in b.challenges:
+            return httpx.Response(400, text="failed")
+        b.challenges.discard(jti)
+        if not verify_es256(b.public_key, f"{parts[0]}.{parts[1]}", parts[2]):
+            return httpx.Response(400, text="failed")
+        b.dbd = f"dbd-value-{b.refreshes}"
+        b.expires_at = _now_ms() + b.max_age_ms
+        headers = httpx.Headers(
+            [
+                ("content-type", "text/html"),
+                ("set-cookie", "x=ignored; Max-Age=900; Path=/; Domain=.slack.test; Secure"),
+                (
+                    "set-cookie",
+                    f"dbd={b.dbd}; Max-Age={b.max_age_ms // 1000}; Path=/; Domain=.slack.test; Secure; HttpOnly; "
+                    "SameSite=Lax",
+                ),
+            ]
+        )
+        return httpx.Response(200, headers=headers, content=b"")
 
     def on(self, method: str, handler: ApiHandler) -> FakeSlack:
         self._api[method] = handler
@@ -296,6 +425,13 @@ class FakeSlack:
                     "lc": "1",
                 }
             )
+        if host == "slack.test" and url.path == "/dbsc/RefreshSession":
+            return self._refresh(request)
+        cookie = request.headers.get("cookie")
+        if host in ("edgeapi.slack.test", "test.slack.com") and not self._bound_ok(cookie):
+            if host == "test.slack.com":
+                self.calls.append(ApiCall(url.path.replace("/api/", "", 1), {}))
+            return self._bound_rejection(cookie)
         if host == "edgeapi.slack.test":
             endpoint = "/".join(url.path.split("/")[3:])
             body: dict[str, Any] = json.loads(request.content or b"{}")
@@ -307,7 +443,11 @@ class FakeSlack:
             return json_response({"ok": True, "results": [source[i] for i in ids if i in source]})
         if host == "test.slack.com":
             method = url.path.replace("/api/", "", 1)
-            fields = parse_multipart(request.headers.get("content-type", ""), request.content)
+            content_type = request.headers.get("content-type", "")
+            if content_type.startswith("application/x-www-form-urlencoded"):
+                fields = dict(parse_qsl(request.content.decode("utf-8")))
+            else:
+                fields = parse_multipart(content_type, request.content)
             self.calls.append(ApiCall(method, fields))
             if fields.get("token") != self.token:
                 return json_response({"ok": False, "error": "invalid_auth"})
@@ -345,6 +485,13 @@ class FakeSlack:
     async def create_web_socket(self, url: str, headers: dict[str, str]) -> FakeSocket:
         sock = FakeSocket(url, headers)
         self.sockets.append(sock)
+        if self.gateway_down or not self._bound_ok(headers.get("Cookie")):
+            # The gateway accepts the socket, then rejects a device-bound session without a valid bound cookie.
+            sock.open()
+            error = {"msg": "service not available", "code": 500, "source": "gatewayserver-test-1"}
+            sock.deliver({"type": "error", "error": error})
+            await sock.wait_open()
+            return sock
         if self.auto_hello:
             sock.open()
             n = len(self.sockets)
