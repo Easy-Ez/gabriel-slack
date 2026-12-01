@@ -18,7 +18,9 @@ async def main() -> None:
     session = load_session_cookie()
     if session is None:
         sys.exit("Set GABRIEL_COOKIE_D first.")
-    client = GabrielClient.from_cookie(cookie_d=session.cookie_d, workspace=session.workspace)
+    client = GabrielClient.from_cookie(
+        cookie_d=session.cookie_d, workspace=session.workspace, device_bound_session=session.device_bound_session
+    )
 
     def log_frame(frame: RawWsFrame) -> None:
         if frame.get("type") != "pong":

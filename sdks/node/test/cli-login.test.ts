@@ -26,10 +26,12 @@ describe("gabriel auth login", () => {
     };
     vi.spyOn(process.stdout, "write").mockImplementation(capture);
     vi.spyOn(process.stderr, "write").mockImplementation(capture);
-    vi.stubGlobal("fetch", async () =>
-      Response.json({
-        teams: { T0123456789: { id: "T0123456789", name: "Your Workspace", domain: "your-workspace", token: TOKEN, user_id: "U0ALICE0001" } },
-      }),
+    vi.stubGlobal("fetch", async (input: string | URL) =>
+      String(input).includes("/api/auth.test")
+        ? Response.json({ ok: true, team_id: "T0123456789", user_id: "U0ALICE0001" })
+        : Response.json({
+            teams: { T0123456789: { id: "T0123456789", name: "Your Workspace", domain: "your-workspace", url: "https://your-workspace.slack.com/", token: TOKEN, user_id: "U0ALICE0001" } },
+          }),
     );
     signInWithBrowser.mockReset();
   });
@@ -59,6 +61,34 @@ describe("gabriel auth login", () => {
     expect(output).toContain("your-workspace (T0123456789) user=U0ALICE0001");
     expect(output).not.toContain(COOKIE);
     expect(output).not.toContain(TOKEN);
+  });
+
+  it("saves the device-bound session state and reports it without secrets", async () => {
+    const { generateSessionKey } = await import("../src/core/dbsc.js");
+    const privateKey = generateSessionKey();
+    const deviceBoundSession = {
+      sessionId: "1234567890",
+      refreshUrl: "https://slack.com/dbsc/RefreshSession",
+      privateKey,
+      cookies: [{ name: "dbd", value: "bound-cookie-secret", expiresAt: Date.now() + 25 * 60_000 }],
+    };
+    signInWithBrowser.mockResolvedValue({ cookieD: COOKIE, workspaces: [], deviceBoundSession, deviceBinding: "bound" });
+
+    expect(await main(["auth", "login", "your-workspace"])).toBe(0);
+
+    expect(loadSession()).toMatchObject({ cookieD: COOKIE, deviceBoundSession });
+    expect(output).toContain("Device-bound session: renewed automatically by the SDK");
+    expect(output).toContain("Web API check (your-workspace): ok");
+    expect(output).not.toContain("bound-cookie-secret");
+    expect(output).not.toContain(privateKey.d!);
+  });
+
+  it("passes --no-device-binding and GABRIEL_CHROME_ARGS to the sign-in", async () => {
+    saved.GABRIEL_CHROME_ARGS = process.env.GABRIEL_CHROME_ARGS;
+    process.env.GABRIEL_CHROME_ARGS = "--proxy-server=http://proxy.example:8080";
+    signInWithBrowser.mockResolvedValue({ cookieD: COOKIE, workspaces: [], deviceBinding: "declined" });
+    expect(await main(["auth", "login", "--no-device-binding"])).toBe(0);
+    expect(signInWithBrowser).toHaveBeenCalledWith(expect.objectContaining({ deviceBinding: false, browserArgs: ["--proxy-server=http://proxy.example:8080"] }));
   });
 
   it("saves nothing when the sign-in fails", async () => {

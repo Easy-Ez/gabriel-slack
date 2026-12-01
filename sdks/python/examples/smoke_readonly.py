@@ -45,6 +45,7 @@ async def main() -> int:
     client = GabrielClient.from_cookie(
         cookie_d=session.cookie_d,
         workspace=session.workspace,
+        device_bound_session=session.device_bound_session,
         loop_guard=LoopGuardOptions(include_self_messages=True),
     )
     counts: Counter[str] = Counter()

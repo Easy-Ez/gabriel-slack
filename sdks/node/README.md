@@ -46,6 +46,29 @@ when the cookie itself expires.
 
 The SDK never logs or emits tokens or cookies, and never returns tokens.
 
+### Device-bound sessions
+
+Slack binds new web sessions to the signing device (Device Bound Session Credentials, since
+2026-11-16): a bound session also needs a short-lived `dbd` cookie (about 25–30 minutes) on every
+request, renewed by signing a challenge with the key registered at sign-in. The SDK handles both
+kinds of session:
+
+* `gabriel auth login` / `signInWithBrowser()` keep the browser from binding the session with its
+  own key. When Slack asks, the SDK registers a key it holds; the result (and `auth.json`) then
+  carries `deviceBoundSession` — pass it as `auth.deviceBoundSession` (`loadSessionCookie()` and
+  `GabrielClient.fromCookie()` do this for you). The SDK renews `dbd` before it expires and after
+  Slack rejects it, and emits `auth.refreshed` with `trigger: "device_bound_session"`. `--no-device-binding`
+  / `deviceBinding: false` leave the session unbound.
+* An ordinary (unbound) session keeps working with `d` alone.
+* A session bound by your own browser cannot be renewed by the SDK. `gabriel auth extract` and
+  `parse-curl` import its `dbd`, which works until it expires; after that, or when Slack demands a
+  binding the SDK does not hold, the client stops with `auth.dead` (`device_bound_session_expired`
+  / `device_bound_elsewhere`). Sign in with `gabriel auth login` instead.
+* `deviceBoundSession` holds a private key: store it like the cookie.
+
+Behind a proxy, pass browser flags to the sign-in window with `browserArgs` (CLI:
+`GABRIEL_CHROME_ARGS="--proxy-server=http://proxy.example:8080"`).
+
 ### Signing in from an app
 
 `signInWithBrowser()` opens a dedicated Chrome / Chromium window with a fresh temporary profile on
@@ -59,13 +82,15 @@ import { GabrielError, listWorkspaces, signInWithBrowser } from "gabriel-slack";
 
 const ctrl = new AbortController(); // e.g. wired to a "Cancel" button
 try {
-  const { cookieD, workspaces } = await signInWithBrowser({
+  const { cookieD, workspaces, deviceBoundSession } = await signInWithBrowser({
     workspace: "your-workspace",      // optional: open this workspace's sign-in page
     timeoutMs: 300_000,               // default
     signal: ctrl.signal,              // abort closes the window
     onStatus: (status) => ui.show(status), // "opening" | "waiting" | "verifying" | "done"
   });
   await keychain.set(`slack.${workspaces[0]!.teamId}.cookie`, cookieD); // your secure storage
+  // Present when Slack bound the session: store it too and pass it as `auth.deviceBoundSession`.
+  if (deviceBoundSession) await keychain.set(`slack.${workspaces[0]!.teamId}.binding`, JSON.stringify(deviceBoundSession));
 } catch (err) {
   if (err instanceof GabrielError && err.code === "BROWSER_NOT_FOUND") ui.askForChrome();
   else throw err;
@@ -84,7 +109,10 @@ const workspaces = await listWorkspaces(stored); // AUTH_DEAD once the cookie is
 | `AUTH_DEAD` | The person signed in, but Slack keeps rejecting the session cookie. |
 
 `browserPath` takes an absolute path to a Chrome-compatible executable when it is not installed in
-a standard location.
+a standard location; `browserArgs` adds launch flags (e.g. `--proxy-server=…`). `deviceBinding`
+(default `true`) controls the device-binding step; `result.deviceBinding` reports its outcome
+(`bound`, `not_requested`, `declined`, `failed` — a failed registration leaves an ordinary session).
+See [Device-bound sessions](#device-bound-sessions).
 
 ## Quick start
 
@@ -408,7 +436,7 @@ in test doubles (see [`test/harness.ts`](https://github.com/Easy-Ez/gabriel-slac
 npx gabriel auth login your-workspace           # sign in in a dedicated Chrome window; saved with mode 0600
 npx gabriel auth extract --port 9222            # read from a Chrome you started with --remote-debugging-port and signed in
 pbpaste | npx gabriel auth parse-curl --save   # "Copy as cURL" of any request from your signed-in Slack tab
-npx gabriel auth status                        # verify and list workspaces (secrets redacted)
+npx gabriel auth status                        # verify (cookie exchange + a Web API call), list workspaces, show the device binding
 npx gabriel auth logout --yes
 ```
 
@@ -420,6 +448,7 @@ Chrome / Chromium is not installed in a standard location.
 | Area | Status |
 | :--- | :--- |
 | Core: auth exchange / refresh / AUTH_DEAD, HTTP + EdgeAPI, WebSocket state machine | ✅ |
+| Device-bound sessions (DBSC): registration at sign-in, bound-cookie renewal, rejection handling | ✅ |
 | Events, hydration, ordering, executor, waitForReply, middleware, pull stream | ✅ |
 | Chat (chunking, FIFO, idempotency, unread guard), streams, threads, files, search, reactions, users, channels | ✅ |
 | Presence + profile/DND pools, reconnect replay, snapshot diffing | ✅ |

@@ -3,6 +3,7 @@ import { GabrielError, TOKEN_INVALID_ERRORS, cancelledError, describeAttempts, f
 import { anySignal, fullJitterDelay, sleep } from "../util/async.js";
 import type { Logger } from "../util/logger.js";
 import type { AuthManager, WorkspaceSession } from "./auth.js";
+import { challengeFrom } from "./dbsc.js";
 import type { ClientMetadata, Endpoints } from "./metadata.js";
 import type { FetchLike, MetricsSink, RequestOpts } from "./types.js";
 
@@ -112,7 +113,9 @@ function xId(now: number): string {
  * - retries by idempotency class (reads, client_msg_id writes, overwrite writes);
  * - every failed attempt is recorded (outcome, duration, transport code) and carried by the
  *   error raised once retries are exhausted;
- * - transparent token refresh + single replay on invalid_auth.
+ * - transparent token refresh + single replay on invalid_auth;
+ * - device-bound sessions: the bound cookie is renewed and the request replayed once when
+ *   Slack answers 403 for it (spec §3.1).
  */
 export class HttpEngine {
   private readonly cooldownUntil = new Map<string, number>();
@@ -191,9 +194,9 @@ export class HttpEngine {
     }
   }
 
-  private headers(session: WorkspaceSession): Record<string, string> {
+  private headers(_session: WorkspaceSession): Record<string, string> {
     return {
-      Cookie: `d=${session.cookieD}`,
+      Cookie: this.deps.auth.cookieHeader(),
       Origin: this.deps.metadata.origin,
       "User-Agent": this.deps.metadata.userAgent,
     };
@@ -209,6 +212,7 @@ export class HttpEngine {
   ): Promise<T> {
     let attempt = 0;
     let authReplayed = false;
+    let bindingReplayed = false;
     const attempts: RequestAttempt[] = opts.attempts ?? [];
     const record = (outcome: AttemptOutcome, startedAt: number, detail?: string) => {
       attempts.push({ outcome, durationMs: this.now() - startedAt, ...(detail ? { detail } : {}) });
@@ -218,6 +222,7 @@ export class HttpEngine {
       if (opts.signal?.aborted) throw cancelledError(opts.signal.reason);
       await this.waitCooldown(bucket, opts.signal);
       const session = this.deps.auth.current();
+      const bindingVersion = this.deps.auth.bindingVersion;
       const { url, init } = build(session);
       if (!isTrustedHost(url, this.deps.endpoints)) {
         throw new GabrielError("INVALID_ARGUMENT", `refusing to send session credentials to ${new URL(url).host}`);
@@ -255,6 +260,17 @@ export class HttpEngine {
           continue;
         }
         throw new GabrielError("RATE_LIMITED", `${label}: rate limited${summary()}`, { retryAfterMs, rawSlackError: "ratelimited", attempts });
+      }
+      if (resp.status === 403 && !bindingReplayed) {
+        // A device-bound session whose bound cookie is missing or expired (spec §3.1).
+        const challenge = challengeFrom(resp.headers);
+        if (challenge || this.deps.auth.deviceBound) {
+          await resp.body?.cancel().catch(() => {});
+          bindingReplayed = true;
+          record("slack_error", started, "HTTP 403 device-bound session");
+          await this.deps.auth.refreshBinding(challenge, bindingVersion);
+          continue;
+        }
       }
       if (resp.status >= 500) {
         await resp.body?.cancel().catch(() => {});

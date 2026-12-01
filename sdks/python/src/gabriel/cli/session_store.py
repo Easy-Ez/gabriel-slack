@@ -15,8 +15,10 @@ import sys
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote
 
+from ..core.dbsc import BoundCookie, DeviceBoundSession
 from ..errors import GabrielError
 
 
@@ -25,11 +27,16 @@ class StoredSession:
     cookie_d: str
     saved_at: str = ""
     workspace: str | None = None
+    #: Device-bound session state (signing key and bound cookie). Secret.
+    device_bound_session: DeviceBoundSession | None = None
 
     def __repr__(self) -> str:
         from ..util.redact import redact_secret
 
-        return f"StoredSession(cookie_d={redact_secret(self.cookie_d)!r}, workspace={self.workspace!r})"
+        return (
+            f"StoredSession(cookie_d={redact_secret(self.cookie_d)!r}, workspace={self.workspace!r}, "
+            f"device_bound={self.device_bound_session is not None})"
+        )
 
 
 @dataclass(kw_only=True, slots=True)
@@ -38,11 +45,16 @@ class SessionCookie:
 
     cookie_d: str
     workspace: str | None = None
+    #: Device-bound session state (spec §3.1). Secret.
+    device_bound_session: DeviceBoundSession | None = None
 
     def __repr__(self) -> str:
         from ..util.redact import redact_secret
 
-        return f"SessionCookie(cookie_d={redact_secret(self.cookie_d)!r}, workspace={self.workspace!r})"
+        return (
+            f"SessionCookie(cookie_d={redact_secret(self.cookie_d)!r}, workspace={self.workspace!r}, "
+            f"device_bound={self.device_bound_session is not None})"
+        )
 
 
 def config_dir() -> Path:
@@ -57,15 +69,19 @@ def session_file() -> Path:
     return config_dir() / "auth.json"
 
 
-def save_session(cookie_d: str, workspace: str | None = None) -> Path:
+def save_session(
+    cookie_d: str, workspace: str | None = None, device_bound_session: DeviceBoundSession | None = None
+) -> Path:
     d = config_dir()
     d.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(d, 0o700)
     file = session_file()
     tmp = file.with_name(f"{file.name}.{os.getpid()}.tmp")
-    body: dict[str, str] = {"cookieD": cookie_d}
+    body: dict[str, Any] = {"cookieD": cookie_d}
     if workspace:
         body["workspace"] = workspace
+    if device_bound_session is not None:
+        body["deviceBoundSession"] = device_bound_session.to_json()
     body["savedAt"] = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -95,6 +111,7 @@ def load_session() -> StoredSession | None:
         cookie_d=cookie,
         saved_at=parsed.get("savedAt") or "",
         workspace=workspace if isinstance(workspace, str) and workspace else None,
+        device_bound_session=DeviceBoundSession.from_json(parsed.get("deviceBoundSession")),
     )
 
 
@@ -112,11 +129,40 @@ def load_session_cookie() -> SessionCookie | None:
     if env:
         return SessionCookie(cookie_d=env, workspace=os.environ.get("GABRIEL_WORKSPACE") or None)
     stored = load_session()
-    return SessionCookie(cookie_d=stored.cookie_d, workspace=stored.workspace) if stored else None
+    if stored is None:
+        return None
+    return SessionCookie(
+        cookie_d=stored.cookie_d, workspace=stored.workspace, device_bound_session=stored.device_bound_session
+    )
 
 
 _HEADER = re.compile(r"""(?:-H|--header)\s+(['"])\s*cookie:\s*([\s\S]*?)\1""", re.IGNORECASE)
 _COOKIE_FLAG = re.compile(r"""(?:-b|--cookie)\s+(['"])([\s\S]*?)\1""")
+
+
+def _cookie_pairs(curl: str) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    candidates = [m.group(2) for m in _HEADER.finditer(curl)] + [m.group(2) for m in _COOKIE_FLAG.finditer(curl)]
+    for c in candidates:
+        for part in c.split(";"):
+            k, sep, rest = part.strip().partition("=")
+            if k and sep:
+                out.append((k, rest.strip()))
+    return out
+
+
+def parse_curl_for_session(curl: str) -> SessionCookie | None:
+    """Extracts the session from a browser "Copy as cURL" command.
+
+    ``d``, plus the bound ``dbd`` cookie when the browser bound the session (spec §3.1). Such an
+    imported binding has no signing key, so it works until ``dbd`` expires (about half an hour).
+    """
+    cookie_d = parse_curl_for_cookie(curl)
+    if cookie_d is None:
+        return None
+    dbd = next((v for k, v in _cookie_pairs(curl) if k == "dbd" and v), None)
+    binding = DeviceBoundSession(cookies=[BoundCookie(name="dbd", value=dbd)]) if dbd else None
+    return SessionCookie(cookie_d=cookie_d, device_bound_session=binding)
 
 
 def parse_curl_for_cookie(curl: str) -> str | None:

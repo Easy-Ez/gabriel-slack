@@ -357,7 +357,8 @@ export interface ConnectionGapEvent extends BaseEvent {
 export interface AuthRefreshedEvent extends BaseEvent {
   type: "auth.refreshed";
   teamId: string;
-  trigger: "invalid_auth" | "token_expired";
+  /** `device_bound_session`: the bound cookie of a device-bound session was renewed (spec §3.1). */
+  trigger: "invalid_auth" | "token_expired" | "device_bound_session";
   refreshedAt: number;
 }
 

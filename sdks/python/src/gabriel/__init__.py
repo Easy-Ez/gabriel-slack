@@ -42,8 +42,16 @@ from .client.scope import ReadPolicy, ScopedClient, ScopedWriteAction, ScopePoli
 from .client.stream import StreamController, StreamResult
 from .core.auth import AuthOptions, AuthTeam, CookieExchangeResult, WorkspaceSession
 from .core.core import KNOWN_FRAME_TYPES, GabrielCore, ProtocolDriftInfo
+from .core.dbsc import BoundCookie, DeviceBoundSession
 from .core.metadata import DEFAULT_CLIENT_METADATA, DEFAULT_ENDPOINTS, ClientMetadata, Endpoints
-from .core.sign_in import SignInResult, SignInStatus, WorkspaceInfo, list_workspaces, sign_in_with_browser
+from .core.sign_in import (
+    DeviceBindingOutcome,
+    SignInResult,
+    SignInStatus,
+    WorkspaceInfo,
+    list_workspaces,
+    sign_in_with_browser,
+)
 from .core.types import MetricsSink, RawWsFrame, RequestOpts, WebSocketFactory, WebSocketLike
 from .core.ws import WsState
 from .errors import AttemptOutcome, GabrielError, GabrielErrorCode, RequestAttempt, is_gabriel_error
@@ -96,6 +104,9 @@ __all__ = [
     "AttributionPatch",
     "AttributionPreset",
     "AuthOptions",
+    "BoundCookie",
+    "DeviceBindingOutcome",
+    "DeviceBoundSession",
     "AuthTeam",
     "ChatSchedulerOptions",
     "ClientMetadata",

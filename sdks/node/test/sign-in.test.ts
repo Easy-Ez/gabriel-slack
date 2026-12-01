@@ -1,3 +1,4 @@
+import { createPublicKey, verify } from "node:crypto";
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -13,6 +14,8 @@ const ENDPOINTS = {
   edgeApiBase: "https://edgeapi.slack.test/cache/",
   wsBase: "wss://ws.slack.test/",
 };
+const DBD = "bound-cookie-value-0123456789";
+const REGISTRATION = '(ES256 RS256); path="https%3A%2F%2Fslack.test%2Fdbsc%2FStartSession"; challenge="registration-challenge-1"';
 const WORKSPACE = { teamId: "T0123456789", domain: "your-workspace", name: "Your Workspace", userId: "U0ALICE0001" };
 
 class FakeProcess extends EventEmitter {
@@ -41,12 +44,21 @@ class FakeDevTools extends EventEmitter {
   }
 
   send(data: string): void {
-    const { id, method } = JSON.parse(data) as { id: number; method: string };
-    this.methods.push(method);
-    const result =
-      method === "Target.getTargets"
-        ? { targetInfos: Array.from({ length: this.browser.windows }, () => ({ type: "page" })) }
-        : { cookies: this.browser.cookies() };
+    const { id, method, sessionId } = JSON.parse(data) as { id: number; method: string; sessionId?: string };
+    this.methods.push(sessionId ? `${method}@${sessionId}` : method);
+    let result: Record<string, unknown> = {};
+    if (method === "Target.getTargets") result = { targetInfos: Array.from({ length: this.browser.windows }, (_, i) => ({ type: "page", targetId: `T${i}` })) };
+    else if (method === "Target.attachToTarget") result = { sessionId: "S1" };
+    else if (method === "Storage.getCookies") {
+      const cookies = this.browser.cookies();
+      result = { cookies };
+      if (this.browser.registration !== undefined && !this.browser.registrationSent && cookies.some((c) => c.name === "d")) {
+        // Slack's sign-in response carries the registration request (observed on the page session).
+        this.browser.registrationSent = true;
+        const event = { method: "Network.responseReceivedExtraInfo", sessionId: "S1", params: { headers: { "secure-session-registration": this.browser.registration } } };
+        setImmediate(() => this.emit("message", Buffer.from(JSON.stringify(event))));
+      }
+    }
     setImmediate(() => this.emit("message", Buffer.from(JSON.stringify({ id, result }))));
   }
 
@@ -74,6 +86,11 @@ class FakeBrowser {
   rejectExchanges = 0;
   writeDevToolsPort = true;
   spawnError: NodeJS.ErrnoException | undefined;
+  /** `Secure-Session-Registration` value Slack sends with the signed-in response, if any. */
+  registration: string | undefined;
+  registrationSent = false;
+  startSessionStatus = 200;
+  readonly startSessions: Array<{ cookie: string; proof: string; origin: string }> = [];
   private polls = 0;
 
   cookies(): Array<{ name: string; domain: string; value: string }> {
@@ -89,6 +106,16 @@ class FakeBrowser {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
     if (url.hostname === "slack.test" && url.pathname === "/api/auth.findTeam") {
       return Response.json({ ok: true, url: "https://your-workspace.slack.com/" });
+    }
+    if (url.hostname === "slack.test" && url.pathname === "/dbsc/StartSession") {
+      const h = new Headers(init?.headers);
+      this.startSessions.push({ cookie: h.get("cookie") ?? "", proof: h.get("secure-session-response") ?? "", origin: h.get("origin") ?? "" });
+      if (this.startSessionStatus !== 200) return new Response("failed", { status: this.startSessionStatus });
+      const headers = new Headers({ "content-type": "application/json" });
+      headers.append("set-cookie", "x=ignored; Max-Age=900; Path=/; Domain=.slack.test; Secure");
+      headers.append("set-cookie", `dbd=${DBD}; Max-Age=1700; Path=/; Domain=.slack.test; Secure; HttpOnly; SameSite=Lax`);
+      const cfg = { session_identifier: "1234567890", refresh_url: "/dbsc/RefreshSession", scope: { origin: "https://slack.test", include_site: true }, credentials: [{ type: "cookie", name: "dbd", attributes: "Path=/; Domain=.slack.test; Secure; HttpOnly; SameSite=Lax" }] };
+      return new Response(JSON.stringify(cfg), { status: 200, headers });
     }
     if (url.hostname === "app.slack.test") {
       this.authCookies.push(new Headers(init?.headers).get("cookie") ?? "");
@@ -139,6 +166,7 @@ class FakeBrowser {
       rejectedGraceMs: 60_000,
       launchTimeoutMs: 500,
       exitWaitMs: 50,
+      registrationGraceMs: 20,
       ...overrides,
     };
   }
@@ -167,7 +195,7 @@ describe("signInWithBrowser", () => {
     const statuses: SignInStatus[] = [];
     const result = await signInWithBrowserWith(browser.deps(), { workspace: "your-workspace", onStatus: (s) => statuses.push(s) });
 
-    expect(result).toEqual({ cookieD: COOKIE, workspaces: [WORKSPACE] });
+    expect(result).toEqual({ cookieD: COOKIE, workspaces: [WORKSPACE], deviceBinding: "not_requested" });
     expectNoSecrets(JSON.stringify(result.workspaces));
     expect(statuses).toEqual(["opening", "waiting", "verifying", "done"]);
 
@@ -178,6 +206,7 @@ describe("signInWithBrowser", () => {
       `--user-data-dir=${browser.profile}`,
       "--no-first-run",
       "--no-default-browser-check",
+      "--disable-features=DeviceBoundSessions,DeviceBoundSessionCredentialsMac",
       "--app=https://your-workspace.slack.com/",
     ]);
     expect(browser.sockets[0]?.url).toBe("ws://127.0.0.1:51234/devtools/browser/0a1b2c3d-test");
@@ -368,6 +397,82 @@ describe("signInWithBrowser", () => {
     const browser = new FakeBrowser();
     expect((await rejection(signInWithBrowserWith(browser.deps(), { timeoutMs: 0 }))).code).toBe("INVALID_ARGUMENT");
     expect(browser.spawns).toHaveLength(0);
+  });
+});
+
+function decodeJwt(jwt: string): { header: Record<string, unknown>; payload: Record<string, unknown>; input: string; sig: Buffer } {
+  const [h, p, sig] = jwt.split(".");
+  return { header: JSON.parse(Buffer.from(h!, "base64url").toString()), payload: JSON.parse(Buffer.from(p!, "base64url").toString()), input: `${h}.${p}`, sig: Buffer.from(sig!, "base64url") };
+}
+
+describe("signInWithBrowser device binding (DBSC)", () => {
+  it("keeps the browser from binding the session itself", async () => {
+    const browser = new FakeBrowser();
+    await signInWithBrowserWith(browser.deps());
+    expect(browser.spawns[0]!.args).toContain("--disable-features=DeviceBoundSessions,DeviceBoundSessionCredentialsMac");
+    expect(browser.sockets[0]!.methods).toContain("Network.enable@S1");
+  });
+
+  it("registers its own key when Slack asks to bind the session", async () => {
+    const browser = new FakeBrowser();
+    browser.registration = REGISTRATION;
+    const before = Date.now();
+    const result = await signInWithBrowserWith(browser.deps());
+
+    expect(result.deviceBinding).toBe("bound");
+    const bound = result.deviceBoundSession!;
+    expect(bound.sessionId).toBe("1234567890");
+    expect(bound.refreshUrl).toBe("https://slack.test/dbsc/RefreshSession");
+    expect(bound.cookies).toHaveLength(1);
+    expect(bound.cookies[0]!.name).toBe("dbd");
+    expect(bound.cookies[0]!.value).toBe(DBD);
+    expect(bound.cookies[0]!.expiresAt).toBeGreaterThanOrEqual(before + 1_700_000);
+
+    expect(browser.startSessions).toHaveLength(1);
+    const call = browser.startSessions[0]!;
+    expect(call.cookie).toContain(`d=${COOKIE}`);
+    expect(call.origin).toBe("https://slack.test");
+    const jwt = decodeJwt(call.proof);
+    expect(jwt.header).toMatchObject({ alg: "ES256", typ: "dbsc+jwt" });
+    expect(jwt.payload).toEqual({ jti: "registration-challenge-1" });
+    // The proof is signed with the key whose public half it carries, and that key is the one returned.
+    const pub = createPublicKey({ key: jwt.header.jwk as never, format: "jwk" });
+    expect(verify("sha256", Buffer.from(jwt.input), { key: pub, dsaEncoding: "ieee-p1363" }, jwt.sig)).toBe(true);
+    expect((jwt.header.jwk as { x: string }).x).toBe(bound.privateKey!.x);
+    expect(jwt.header.jwk).not.toHaveProperty("d");
+  });
+
+  it("stays unbound when the registration is refused", async () => {
+    const browser = new FakeBrowser();
+    browser.registration = REGISTRATION;
+    browser.startSessionStatus = 400;
+    const result = await signInWithBrowserWith(browser.deps());
+    expect(result).toEqual({ cookieD: COOKIE, workspaces: [WORKSPACE], deviceBinding: "failed" });
+  });
+
+  it("does not register with deviceBinding: false", async () => {
+    const browser = new FakeBrowser();
+    browser.registration = REGISTRATION;
+    const result = await signInWithBrowserWith(browser.deps(), { deviceBinding: false });
+    expect(result.deviceBinding).toBe("declined");
+    expect(browser.startSessions).toHaveLength(0);
+  });
+
+  it("ignores a registration pointing outside https Slack hosts", async () => {
+    const browser = new FakeBrowser();
+    browser.registration = '(ES256); path="https://evil.example/dbsc/StartSession"; challenge="c"';
+    const result = await signInWithBrowserWith(browser.deps());
+    expect(result.deviceBinding).toBe("not_requested");
+    expect(browser.startSessions).toHaveLength(0);
+  });
+
+  it("passes extra browser flags and rejects reserved ones", async () => {
+    const browser = new FakeBrowser();
+    await signInWithBrowserWith(browser.deps(), { browserArgs: ["--proxy-server=http://proxy.example:8080"] });
+    expect(browser.spawns[0]!.args).toContain("--proxy-server=http://proxy.example:8080");
+    for (const bad of [["--user-data-dir=/tmp/x"], ["--remote-debugging-port=1"], ["not-a-flag"]]) {
+      expect((await rejection(signInWithBrowserWith(new FakeBrowser().deps(), { browserArgs: bad }))).code).toBe("INVALID_ARGUMENT");
+    }
   });
 });
 

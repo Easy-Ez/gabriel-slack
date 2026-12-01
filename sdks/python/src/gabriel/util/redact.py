@@ -19,6 +19,7 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"xox[a-z]-[A-Za-z0-9%\-_.]+"), "xox?-[REDACTED]"),
     (re.compile(r"(\b(?:token|frt)=)[^&\s\"']+"), r"\1[REDACTED]"),
     (re.compile(r"(\bd=)[^;\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(\bdbd=)[^;\s\"']+"), r"\1[REDACTED]"),
     (re.compile(r"(Bearer\s+)[^\s\"']+", re.IGNORECASE), r"\1[REDACTED]"),
 ]
 

@@ -16,6 +16,7 @@ import httpx
 
 from ..core.auth import AuthDead, AuthEvent, AuthOptions
 from ..core.core import GabrielCore, ProtocolDriftInfo
+from ..core.dbsc import DeviceBoundSession
 from ..core.metadata import ClientMetadata, Endpoints
 from ..core.types import MetricsSink, RawWsFrame, WebSocketFactory, noop_metrics
 from ..core.ws import HelloInfo, ReconnectingInfo, WsState, WsTimings
@@ -389,14 +390,16 @@ class GabrielClient:
         token: str | None = None,
         workspace: str | None = None,
         allowed_teams: Sequence[str] | None = None,
+        device_bound_session: DeviceBoundSession | None = None,
         **options: Any,
     ) -> GabrielClient:
-        """Only the session cookie is required."""
+        """Only the session cookie is required (plus ``device_bound_session`` for a device-bound session)."""
         auth = AuthOptions(
             cookie_d=cookie_d,
             token=token,
             workspace=workspace,
             allowed_teams=list(allowed_teams) if allowed_teams is not None else None,
+            device_bound_session=device_bound_session,
         )
         return cls(auth=auth, **options)
 

@@ -1457,7 +1457,8 @@
         "trigger": {
           "enum": [
             "invalid_auth",
-            "token_expired"
+            "token_expired",
+            "device_bound_session"
           ]
         },
         "refreshedAt": {

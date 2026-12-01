@@ -53,17 +53,24 @@ pbpaste | npx gabriel auth parse-curl --save   # 从浏览器里 "Copy as cURL" 
 npx gabriel auth status                    # 验证并列出已登录的工作区
 ```
 
-Chrome 不在常见安装位置时，用环境变量 `GABRIEL_CHROME_PATH` 指定可执行文件路径。
+Chrome 不在常见安装位置时，用环境变量 `GABRIEL_CHROME_PATH` 指定可执行文件路径；需要给登录窗口加启动参数（例如走代理）时用 `GABRIEL_CHROME_ARGS="--proxy-server=http://proxy.example:8080"`。
+
+**设备绑定会话（DBSC）**：2026-11-16 起，Slack 会把新登录的网页会话绑定到登录设备上。绑定后的会话除了 `d` 还需要一个约 25–30 分钟过期的 `dbd` Cookie，要用登录时注册的密钥签名续期。SDK 两种会话都支持：
+
+- `gabriel auth login` / `signInWithBrowser()` 不让浏览器用它自己的密钥绑定；Slack 要求绑定时，由 SDK 注册自己持有的密钥，绑定信息（含私钥）随会话一起保存在 `auth.json`，`loadSessionCookie()` 和 `GabrielClient.fromCookie()` 会自动带上。SDK 在 `dbd` 过期前自动续期，被 Slack 拒绝时也会续期后重试，并派发 `auth.refreshed`（`trigger: "device_bound_session"`）。加 `--no-device-binding` 则保持不绑定。
+- 没有绑定的普通会话照旧只用 `d`。
+- 用你日常浏览器登录、已被浏览器绑定的会话，SDK 无法续期：`auth extract` / `parse-curl` 会一并导入 `dbd`，但只能用到它过期为止；之后（或 Slack 要求一个 SDK 没有的绑定时）客户端以 `auth.dead` 停止（`device_bound_session_expired` / `device_bound_elsewhere`），请改用 `gabriel auth login` 登录。
+- 绑定信息里有私钥，和 Cookie 一样妥善保管。
 
 代码里用 `loadSessionCookie()` 读取：优先取环境变量 `GABRIEL_COOKIE_D`，其次取上面保存的文件。生产环境请从密钥管理系统注入环境变量，**不要硬编码**。长期运行的团队机器人建议使用独立的服务账号会话，并对 `auth.dead` 设置告警。
 
-桌面应用可以直接调用 `signInWithBrowser()`：它打开同样的独立 Chrome 窗口（临时 profile），用户登录完成后返回 `{ cookieD, workspaces }`，不写 `auth.json`、不向终端输出任何内容，进度只通过 `onStatus` 回调（`opening` / `waiting` / `verifying` / `done`）通知；Cookie 由应用自己存进系统钥匙串。之后用 `listWorkspaces(cookieD)` 检查 Cookie 是否仍有效并列出工作区（不返回令牌）。
+桌面应用可以直接调用 `signInWithBrowser()`：它打开同样的独立 Chrome 窗口（临时 profile），用户登录完成后返回 `{ cookieD, workspaces, deviceBoundSession? }`（会话被绑定时才有 `deviceBoundSession`，构造客户端时作为 `auth.deviceBoundSession` 传入），不写 `auth.json`、不向终端输出任何内容，进度只通过 `onStatus` 回调（`opening` / `waiting` / `verifying` / `done`）通知；Cookie 由应用自己存进系统钥匙串。之后用 `listWorkspaces(cookieD)` 检查 Cookie 是否仍有效并列出工作区（不返回令牌）。
 
 ```typescript
 import { listWorkspaces, signInWithBrowser } from "gabriel-slack";
 
 const { cookieD, workspaces } = await signInWithBrowser({ workspace: "your-workspace", signal, onStatus: showStatus });
-await keychain.set(`slack.${workspaces[0]!.teamId}.cookie`, cookieD); // 应用自己的安全存储
+await keychain.set(`slack.${workspaces[0]!.teamId}.cookie`, cookieD); // 应用自己的安全存储（有 deviceBoundSession 时一并保存）
 const stillValid = await listWorkspaces(cookieD); // Cookie 失效时抛 AUTH_DEAD
 ```
 

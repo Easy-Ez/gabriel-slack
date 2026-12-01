@@ -2,7 +2,7 @@ import { GabrielError } from "../errors.js";
 import { fullJitterDelay } from "../util/async.js";
 import type { Logger } from "../util/logger.js";
 import { scrubSecrets } from "../util/redact.js";
-import type { AuthManager } from "./auth.js";
+import type { AuthManager, RefreshTrigger } from "./auth.js";
 import { buildStartArgs, type ClientMetadata, type Endpoints } from "./metadata.js";
 import type { MetricsSink, RawWsFrame, WebSocketFactory, WebSocketLike } from "./types.js";
 
@@ -66,6 +66,8 @@ interface PendingCommand {
 
 const FRT_INVALID_MESSAGES = new Set(["Subscription failure from the CS", "Socket URL has expired"]);
 const SERVER_BUSY_MESSAGES = new Set(["rate_limited", "ratelimited", "Ratelimited", "backend_overloaded", "unknown"]);
+/** Error-frame message the gateway sends before `hello` when a device-bound session lacks a valid bound cookie. */
+const DEVICE_BOUND_REJECTION = "service not available";
 
 /**
  * WebSocket lifecycle state machine (spec/behavior.md §5.2):
@@ -194,6 +196,11 @@ export class WsConnection {
       this.setState("AUTH_DEAD");
       return;
     }
+    if (this.deps.auth.bindingStale()) {
+      // Renew the bound cookie first; the gateway rejects an expired one (spec §3.1).
+      void this.refreshCredentials("device_bound_session");
+      return;
+    }
     const useFast =
       this.frtUrl !== undefined &&
       !this.fastFailed &&
@@ -205,7 +212,7 @@ export class WsConnection {
     this.setState(useFast ? "CONNECTING_FAST" : "CONNECTING_COLD");
 
     const headers = {
-      Cookie: `d=${session.cookieD}`,
+      Cookie: this.deps.auth.cookieHeader(),
       Origin: this.deps.metadata.origin,
       "User-Agent": this.deps.metadata.userAgent,
     };
@@ -355,12 +362,39 @@ export class WsConnection {
       void this.refreshCredentials("invalid_auth");
       return;
     }
+    if (msg === DEVICE_BOUND_REJECTION && !this.connectingFast && this.stateValue === "AWAITING_HELLO") {
+      // Also how the gateway rejects a device-bound session without a valid bound cookie.
+      this.teardown(4000, "service_unavailable");
+      void this.recoverBinding();
+      return;
+    }
     if (SERVER_BUSY_MESSAGES.has(msg)) {
       this.nextDelayOverrideMs = err.retry_after ? err.retry_after * 1000 : SERVER_BUSY_DEFAULT_MS;
     }
   }
 
-  private async refreshCredentials(trigger: "invalid_auth" | "token_expired"): Promise<void> {
+  private async recoverBinding(): Promise<void> {
+    this.setState("CREDENTIAL_REFRESH");
+    try {
+      const renewed = await this.deps.auth.recoverBinding();
+      if (renewed) {
+        clearTimeout(this.backoffTimer);
+        this.attempt = 0;
+        this.setState("DISCONNECTED");
+        this.connect();
+        return;
+      }
+    } catch (err) {
+      if (err instanceof GabrielError && err.code === "AUTH_DEAD") {
+        this.stopped = true;
+        this.setState("AUTH_DEAD");
+        return;
+      }
+    }
+    this.scheduleReconnect(false);
+  }
+
+  private async refreshCredentials(trigger: RefreshTrigger): Promise<void> {
     this.setState("CREDENTIAL_REFRESH");
     const failedToken = this.safeToken();
     try {

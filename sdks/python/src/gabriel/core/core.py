@@ -198,7 +198,7 @@ class GabrielCore:
                 resp = await self._http_client.post(
                     urljoin(provisional.api_base, "api/auth.test"),
                     headers={
-                        "Cookie": f"d={provisional.cookie_d}",
+                        "Cookie": self.auth_manager.cookie_header(),
                         "Origin": self.metadata.origin,
                         "User-Agent": self.metadata.user_agent,
                     },
@@ -233,15 +233,18 @@ class GabrielCore:
         if self._started:
             return
         self._started = True
+        self.auth_manager.schedule_binding_refresh()
         self.ws.start()
 
     def disconnect(self) -> None:
         self._started = False
         self.ws.stop()
+        self.auth_manager.dispose()
 
     async def close(self) -> None:
         """:meth:`disconnect`, wait for sockets to close, and release the owned HTTP client."""
         self._started = False
+        self.auth_manager.dispose()
         await self.ws.aclose()
         if self._owns_http_client:
             await self._http_client.aclose()

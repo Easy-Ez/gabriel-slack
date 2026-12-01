@@ -23,6 +23,22 @@ All notable changes to the Python SDK are documented here. The format follows
   - A share into a thread adds the thread to the recovery activity list, as `chat.send` does.
   - Shares are not queued behind `chat.send` posts to the same channel: await a send before sharing
     when the order matters.
+- Device-bound sessions (Slack's Device Bound Session Credentials, used for new web sign-ins since
+  2026-11-16). A bound session needs a short-lived `dbd` cookie (about 25–30 min) next to `d`.
+  - `sign_in_with_browser()` / `gabriel auth login` keep the browser from binding the session with its
+    own key; when Slack asks, the SDK registers a key it holds and returns `device_bound_session`
+    (saved in `auth.json`; pass it as `device_bound_session` — `load_session_cookie()` and
+    `GabrielClient.from_cookie()` do this). `result.device_binding` reports `bound`, `not_requested`,
+    `declined` or `failed`; `device_binding=False` / `--no-device-binding` leave the session unbound.
+  - The SDK renews `dbd` 3 minutes before it expires, before opening a WebSocket, and after Slack
+    rejects it (HTTP 403, or the gateway's `service not available` before `hello`), then replays the
+    request once. Renewals emit `auth.refreshed` with `trigger: "device_bound_session"`.
+  - A binding the SDK cannot renew ends in `auth.dead` with `device_bound_elsewhere` (bound by a
+    browser), `device_bound_session_expired` (imported `dbd` expired) or
+    `device_bound_refresh_rejected`.
+  - `gabriel auth extract` and `parse-curl` also import `dbd` (works until it expires).
+- `sign_in_with_browser(browser_args=…)` and `GABRIEL_CHROME_ARGS` add launch flags to the sign-in
+  window, e.g. `--proxy-server=…`.
 
 ### Changed
 - Scoped `files.upload`: the approval hook's params also carry `"thread_ts"` and `"intro_markdown"`.
@@ -30,6 +46,9 @@ All notable changes to the Python SDK are documented here. The format follows
   said "threads this client wrote in").
 - `FilesApi`'s third constructor argument is now a `FilesHooks`; a bare callable (positional or
   `on_client_msg_id=`) is still accepted and taken as the client_msg_id callback it was before.
+- New dependency: `cryptography` (ES256 signing).
+- Ordinary (unbound) sessions are unchanged. `gabriel auth status` now also makes one Web API call,
+  since the cookie exchange does not check the device binding, and shows the binding.
 
 ## [0.9.1] - 2026-11-30
 

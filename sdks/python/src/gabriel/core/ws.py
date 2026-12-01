@@ -180,6 +180,8 @@ class _Pending:
 
 _FRT_INVALID_MESSAGES = frozenset({"Subscription failure from the CS", "Socket URL has expired"})
 _SERVER_BUSY_MESSAGES = frozenset({"rate_limited", "ratelimited", "Ratelimited", "backend_overloaded", "unknown"})
+#: Error-frame message the gateway sends before ``hello`` when a device-bound session lacks a valid bound cookie.
+_DEVICE_BOUND_REJECTION = "service not available"
 
 _CONNECTED_STATES = frozenset({"RESYNCING", "READY", "READY_DEGRADED"})
 
@@ -408,6 +410,10 @@ class WsConnection:
         except Exception:
             self._set_state("AUTH_DEAD")
             return
+        if self._auth.binding_stale():
+            # Renew the bound cookie first; the gateway rejects an expired one (spec §3.1).
+            spawn(self._refresh_credentials("device_bound_session"), self._tasks)
+            return
         use_fast = (
             self._frt_url is not None
             and not self._fast_failed
@@ -422,7 +428,7 @@ class WsConnection:
         epoch = self._epoch
         self._set_state("CONNECTING_FAST" if use_fast else "CONNECTING_COLD")
         headers = {
-            "Cookie": f"d={session.cookie_d}",
+            "Cookie": self._auth.cookie_header(),
             "Origin": self._metadata.origin,
             "User-Agent": self._metadata.user_agent,
         }
@@ -593,12 +599,37 @@ class WsConnection:
             self._teardown(4000, "invalid_auth")
             spawn(self._refresh_credentials("invalid_auth"), self._tasks)
             return
+        if msg == _DEVICE_BOUND_REJECTION and not self._connecting_fast and self._state == "AWAITING_HELLO":
+            # Also how the gateway rejects a device-bound session without a valid bound cookie.
+            self._teardown(4000, "service_unavailable")
+            spawn(self._recover_binding(), self._tasks)
+            return
         if msg in _SERVER_BUSY_MESSAGES:
             retry_after = err.get("retry_after")
             if isinstance(retry_after, int | float) and not isinstance(retry_after, bool) and retry_after:
                 self._next_delay_override = float(retry_after)
             else:
                 self._next_delay_override = self.timings.server_busy_default
+
+    async def _recover_binding(self) -> None:
+        self._set_state("CREDENTIAL_REFRESH")
+        try:
+            renewed = await self._auth.recover_binding()
+        except GabrielError as err:
+            if err.code == "AUTH_DEAD":
+                self._stopped = True
+                self._set_state("AUTH_DEAD")
+                return
+            renewed = False
+        except Exception:
+            renewed = False
+        if renewed:
+            self._cancel_backoff()
+            self._attempt = 0
+            self._set_state("DISCONNECTED")
+            self._connect()
+            return
+        self._schedule_reconnect(False)
 
     async def _refresh_credentials(self, trigger: RefreshTrigger) -> None:
         self._set_state("CREDENTIAL_REFRESH")

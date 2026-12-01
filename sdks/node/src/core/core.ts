@@ -133,7 +133,7 @@ export class GabrielCore {
       // Token supplied explicitly: verify the pairing and derive identity via auth.test.
       const resp = await this.fetchImpl(new URL("api/auth.test", provisional.apiBase), {
         method: "POST",
-        headers: { Cookie: `d=${provisional.cookieD}`, Origin: this.metadata.origin, "User-Agent": this.metadata.userAgent },
+        headers: { Cookie: this.authManager.cookieHeader(), Origin: this.metadata.origin, "User-Agent": this.metadata.userAgent },
         body: new URLSearchParams({ token: provisional.token }),
         signal: AbortSignal.timeout(15_000),
       });
@@ -150,12 +150,14 @@ export class GabrielCore {
     await this.initialize();
     if (this.started) return;
     this.started = true;
+    this.authManager.scheduleBindingRefresh();
     this.ws.start();
   }
 
   disconnect(): void {
     this.started = false;
     this.ws.stop();
+    this.authManager.dispose();
   }
 
   callWebApi<T = Record<string, unknown>>(method: string, fields: Record<string, unknown> = {}, opts?: RequestOpts): Promise<T> {

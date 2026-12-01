@@ -58,9 +58,9 @@ The only required secret is the `d` session cookie. Everything else is derived:
 ```mermaid
 stateDiagram-v2
     [*] --> VALID: cookie exchange succeeds
-    VALID --> REFRESHING: invalid_auth / token_expired
-    REFRESHING --> VALID: new workspace token
-    REFRESHING --> AUTH_DEAD: cookie signed out
+    VALID --> REFRESHING: invalid_auth / token_expired / bound cookie expiring or rejected
+    REFRESHING --> VALID: new workspace token / new bound cookie
+    REFRESHING --> AUTH_DEAD: cookie signed out / binding cannot be renewed
     AUTH_DEAD --> [*]: stop, emit auth.dead
 ```
 
@@ -77,6 +77,11 @@ stateDiagram-v2
   token); `listWorkspaces()` / `list_workspaces()` re-checks a stored cookie. Storage stays with the
   caller (an OS keychain in a desktop app, `auth.json` for the `gabriel auth login` CLI, which is
   built on the same function).
+* Device-bound sessions (Slack's DBSC, [spec §3.1](../spec/behavior.md#31-device-bound-sessions-dbsc)):
+  when Slack asks to bind a new session, the sign-in registers a key the SDK holds instead of
+  letting the browser bind it. The bound cookie (`dbd`, ~25–30 min) then rides on every request
+  next to `d`; the SDK renews it ahead of expiry and after a rejection by signing Slack's challenge,
+  with the same singleflight-and-replay rules as token refreshes. Unbound sessions are unaffected.
 
 ## 4. Connection lifecycle
 

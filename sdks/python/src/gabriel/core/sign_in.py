@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 import httpx
 from websockets.exceptions import ConnectionClosed
@@ -27,12 +27,18 @@ from ..errors import GabrielError, cancelled_error
 from ..util.aio import AbortController, AbortSignal, race_signal, sleep
 from ..util.redact import redact_secret
 from .auth import AuthDeps, AuthTeam, exchange_cookie, find_team
+from .dbsc import REGISTRATION_HEADERS, DeviceBoundSession, RegistrationRequest, parse_registration, start_session
 from .metadata import DEFAULT_CLIENT_METADATA, DEFAULT_ENDPOINTS, ClientMetadata, Endpoints
 
 T = TypeVar("T")
 
 #: Progress of :func:`sign_in_with_browser`. ``verifying`` and ``waiting`` may alternate during SSO redirects.
 SignInStatus = Literal["opening", "waiting", "verifying", "done"]
+
+#: Outcome of the device-binding step: ``bound`` (``device_bound_session`` is set), ``not_requested``
+#: (Slack did not ask), ``declined`` (``device_binding=False``) or ``failed`` (Slack refused the
+#: registration; the session stays unbound and works with ``d`` alone).
+DeviceBindingOutcome = Literal["bound", "not_requested", "declined", "failed"]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -50,9 +56,15 @@ class SignInResult:
     #: The ``.slack.com`` ``d`` session cookie (``xoxd-…``). Treat it like a password.
     cookie_d: str = field(repr=False)
     workspaces: list[WorkspaceInfo]
+    device_binding: DeviceBindingOutcome = "not_requested"
+    #: Device-bound session state to pass as ``AuthOptions.device_bound_session``. Secret (holds the signing key).
+    device_bound_session: DeviceBoundSession | None = field(default=None, repr=False)
 
     def __repr__(self) -> str:
-        return f"SignInResult(cookie_d={redact_secret(self.cookie_d)!r}, workspaces={self.workspaces!r})"
+        return (
+            f"SignInResult(cookie_d={redact_secret(self.cookie_d)!r}, workspaces={self.workspaces!r}, "
+            f"device_binding={self.device_binding!r})"
+        )
 
 
 class BrowserProcess(Protocol):
@@ -125,6 +137,8 @@ class SignInDeps:
     launch_timeout: float = 15.0
     #: How long to wait for the browser to exit after terminate() before kill().
     exit_wait: float = 3.0
+    #: How long to wait for Slack's device-binding request after the cookie verifies.
+    registration_grace: float = 1.5
 
 
 _CHROME_CANDIDATES = [
@@ -137,6 +151,10 @@ _CHROME_CANDIDATES = [
 ]
 
 _DEFAULT_SIGN_IN_URL = "https://slack.com/signin"
+#: Chrome features that would bind the session to the browser's own key.
+_BROWSER_DBSC_FEATURES = "DeviceBoundSessions,DeviceBoundSessionCredentialsMac"
+_BROWSER_ARG = re.compile(r"--[a-z0-9-]+(=.*)?", re.IGNORECASE | re.DOTALL)
+_RESERVED_ARG = re.compile(r"--(user-data-dir|remote-debugging|app)\b", re.IGNORECASE)
 _CDP_CALL_TIMEOUT = 10.0
 _EXCHANGE_TIMEOUT = 15.0
 _SLACK_DOMAIN = re.compile(r"(^|\.)slack\.com$")
@@ -194,7 +212,9 @@ async def sign_in_with_browser(
     timeout: float = 300.0,
     signal: AbortSignal | None = None,
     browser_path: str | None = None,
+    browser_args: list[str] | None = None,
     on_status: Callable[[SignInStatus], None] | None = None,
+    device_binding: bool = True,
 ) -> SignInResult:
     """Signs in to Slack in a dedicated Chrome window (fresh temporary profile).
 
@@ -212,7 +232,12 @@ async def sign_in_with_browser(
         signal: Aborting closes the window and raises ``CANCELLED``. Task cancellation works too.
         browser_path: Absolute path of a Chrome / Chromium executable. Default: the first one found
             in the usual install locations.
+        browser_args: Extra browser flags, e.g. ``--proxy-server=…``. Each must start with ``--``;
+            profile and DevTools flags are reserved.
         on_status: Progress callback. Exceptions it raises are ignored.
+        device_binding: When Slack asks to bind the new session to the device (DBSC, spec §3.1),
+            register a key held by this SDK so the session can be renewed without a browser.
+            ``False`` leaves the session unbound.
 
     Raises:
         GabrielError: ``BROWSER_NOT_FOUND`` (no Chrome / Chromium), ``SIGN_IN_TIMEOUT``, ``CANCELLED``
@@ -225,7 +250,9 @@ async def sign_in_with_browser(
         timeout=timeout,
         signal=signal,
         browser_path=browser_path,
+        browser_args=browser_args,
         on_status=on_status,
+        device_binding=device_binding,
     )
 
 
@@ -290,24 +317,42 @@ def _cookie_rejected() -> GabrielError:
 
 
 class _Cdp:
-    """Sequential CDP calls on the browser-level DevTools socket."""
+    """Sequential CDP calls on the browser-level DevTools socket.
 
-    def __init__(self, socket: CdpSocket) -> None:
+    Events (messages with a ``method``) read while waiting for a reply go to ``on_event``.
+    """
+
+    def __init__(self, socket: CdpSocket, on_event: Callable[[dict[str, Any]], None] | None = None) -> None:
         self._socket = socket
         self._seq = 0
+        self._on_event = on_event
 
-    async def call(self, method: str) -> dict[str, Any]:
+    async def call(
+        self, method: str, params: dict[str, Any] | None = None, session_id: str | None = None
+    ) -> dict[str, Any]:
         self._seq += 1
         call_id = self._seq
+        message: dict[str, Any] = {"id": call_id, "method": method}
+        if params is not None:
+            message["params"] = params
+        if session_id is not None:
+            message["sessionId"] = session_id
         try:
-            await self._socket.send(json.dumps({"id": call_id, "method": method}))
+            await self._socket.send(json.dumps(message))
             async with asyncio.timeout(_CDP_CALL_TIMEOUT):
                 while True:
                     try:
                         msg = json.loads(await self._socket.recv())
                     except ValueError:
                         continue
-                    if not isinstance(msg, dict) or msg.get("id") != call_id:
+                    if not isinstance(msg, dict):
+                        continue
+                    if "id" not in msg and isinstance(msg.get("method"), str):
+                        if self._on_event is not None:
+                            with contextlib.suppress(Exception):
+                                self._on_event(msg)
+                        continue
+                    if msg.get("id") != call_id:
                         continue
                     if msg.get("error"):
                         raise GabrielError("INVALID_STATE", f"the sign-in browser window rejected {method}")
@@ -326,7 +371,9 @@ async def sign_in_with_browser_with(
     timeout: float = 300.0,
     signal: AbortSignal | None = None,
     browser_path: str | None = None,
+    browser_args: list[str] | None = None,
     on_status: Callable[[SignInStatus], None] | None = None,
+    device_binding: bool = True,
 ) -> SignInResult:
     """:func:`sign_in_with_browser` with injected dependencies."""
     if isinstance(timeout, bool) or not isinstance(timeout, int | float) or not 0 < timeout < float("inf"):
@@ -336,21 +383,105 @@ async def sign_in_with_browser_with(
     if signal is not None:
         signal.throw_if_aborted()
     browser = _resolve_browser(browser_path, deps.exists)
+    extra_args = list(browser_args or [])
+    if any(not isinstance(a, str) or not _BROWSER_ARG.fullmatch(a) or _RESERVED_ARG.match(a) for a in extra_args):
+        raise GabrielError(
+            "INVALID_ARGUMENT",
+            "browser_args: each entry must be a `--flag` or `--flag=value`; --user-data-dir, --remote-debugging-* "
+            "and --app are reserved",
+        )
+    opts = _RunOptions(
+        browser=browser,
+        workspace=workspace,
+        timeout=timeout,
+        signal=signal,
+        on_status=on_status,
+        extra_args=extra_args,
+        device_binding=device_binding,
+    )
     if deps.http_client is not None:
-        return await _run(deps, deps.http_client, browser, workspace, timeout, signal, on_status)
+        return await _run(deps, deps.http_client, opts)
     async with httpx.AsyncClient(timeout=_EXCHANGE_TIMEOUT) as http:
-        return await _run(deps, http, browser, workspace, timeout, signal, on_status)
+        return await _run(deps, http, opts)
 
 
-async def _run(
-    deps: SignInDeps,
-    http: httpx.AsyncClient,
-    browser: str,
-    workspace: str | None,
-    timeout: float,
-    signal: AbortSignal | None,
-    on_status: Callable[[SignInStatus], None] | None,
-) -> SignInResult:
+@dataclass(slots=True, kw_only=True)
+class _RunOptions:
+    browser: str
+    workspace: str | None
+    timeout: float
+    signal: AbortSignal | None
+    on_status: Callable[[SignInStatus], None] | None
+    extra_args: list[str]
+    device_binding: bool
+
+
+class _Registrations:
+    """Registration requests Slack attaches to sign-in responses, captured over DevTools."""
+
+    def __init__(self, trusted_hosts: set[str]) -> None:
+        self.latest: RegistrationRequest | None = None
+        #: Pages attached after the start; Network is enabled on them from the poll loop
+        #: (CDP calls are sequential on one socket).
+        self.pending_sessions: list[str] = []
+        self._trusted_hosts = trusted_hosts
+
+    def _is_slack_url(self, url: str) -> bool:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        # Registration requests carry the session cookies, so only https Slack hosts qualify.
+        return parts.scheme == "https" and (_SLACK_DOMAIN.search(host) is not None or host in self._trusted_hosts)
+
+    def on_event(self, msg: dict[str, Any]) -> None:
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            return
+        if msg.get("method") == "Target.attachedToTarget":
+            session_id = params.get("sessionId")
+            if isinstance(session_id, str):
+                self.pending_sessions.append(session_id)
+            return
+        if msg.get("method") != "Network.responseReceivedExtraInfo":
+            return
+        headers = params.get("headers")
+        for name, value in headers.items() if isinstance(headers, dict) else []:
+            if str(name).lower() not in REGISTRATION_HEADERS or not isinstance(value, str):
+                continue
+            for line in value.split("\n"):
+                for reg in parse_registration(line, "https://slack.com/"):
+                    if self._is_slack_url(reg.url):
+                        self.latest = reg
+
+    async def enable_pending(self, cdp: _Cdp, guard: Callable[[Awaitable[Any]], Awaitable[Any]]) -> None:
+        while self.pending_sessions:
+            await guard(cdp.call("Network.enable", {}, self.pending_sessions.pop(0)))
+
+
+def _slack_cookies(cookies: Any) -> dict[str, str]:
+    """All ``.slack.com`` cookies of the sign-in window, by name."""
+    out: dict[str, str] = {}
+    for c in cookies if isinstance(cookies, list) else []:
+        if not isinstance(c, dict):
+            continue
+        name, value, domain = c.get("name"), c.get("value"), c.get("domain")
+        if (
+            isinstance(name, str)
+            and isinstance(value, str)
+            and isinstance(domain, str)
+            and _SLACK_DOMAIN.search(domain.lstrip("."))
+        ):
+            out[name] = value
+    return out
+
+
+async def _run(deps: SignInDeps, http: httpx.AsyncClient, opts: _RunOptions) -> SignInResult:
+    browser, workspace, timeout, signal, on_status = (
+        opts.browser,
+        opts.workspace,
+        opts.timeout,
+        opts.signal,
+        opts.on_status,
+    )
     last_status: list[SignInStatus] = []
 
     def report(status: SignInStatus) -> None:
@@ -406,6 +537,9 @@ async def _run(
                         f"--user-data-dir={profile}",
                         "--no-first-run",
                         "--no-default-browser-check",
+                        # The SDK, not the browser, answers Slack's device-binding request (spec §3.1).
+                        f"--disable-features={_BROWSER_DBSC_FEATURES}",
+                        *opts.extra_args,
                         f"--app={login_url}",
                     ],
                 )
@@ -419,11 +553,29 @@ async def _run(
             socket = await guard(_within(deps.launch_timeout, deps.connect(ws_url)))
         except (OSError, TimeoutError) as err:
             raise GabrielError("INVALID_STATE", "could not reach the sign-in browser window", cause=err) from None
-        cdp = _Cdp(socket)
+        trusted = {urlsplit(u).hostname or "" for u in (deps.endpoints.public_api_base, deps.endpoints.auth_url)}
+        registrations = _Registrations(trusted)
+        cdp = _Cdp(socket, registrations.on_event)
+        await guard(
+            cdp.call("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True})
+        )
+        initial = (await guard(cdp.call("Target.getTargets"))).get("targetInfos")
+        for t in initial if isinstance(initial, list) else []:
+            if (
+                not isinstance(t, dict)
+                or t.get("type") not in ("page", "app")
+                or not isinstance(t.get("targetId"), str)
+            ):
+                continue
+            attached = await guard(cdp.call("Target.attachToTarget", {"targetId": t["targetId"], "flatten": True}))
+            session_id = attached.get("sessionId")
+            if isinstance(session_id, str):
+                await guard(cdp.call("Network.enable", {}, session_id))
 
         report("waiting")
         saw_window = False
         while True:
+            await registrations.enable_pending(cdp, guard)
             # On macOS closing the last window leaves Chrome running, so watch the targets too.
             targets = (await guard(cdp.call("Target.getTargets"))).get("targetInfos")
             windows = (
@@ -441,7 +593,7 @@ async def _run(
                 report("verifying")
                 try:
                     workspaces = await guard(_exchange(deps, http, cookie_d, stop.signal))
-                    result = SignInResult(cookie_d=cookie_d, workspaces=workspaces)
+                    result = await _bind(deps, http, opts, cdp, registrations, guard, stop.signal, cookie_d, workspaces)
                     break
                 except GabrielError as err:
                     if stop.signal.aborted:
@@ -478,6 +630,42 @@ async def _run(
                 deps.rmtree(profile)
     report("done")
     return result
+
+
+async def _bind(
+    deps: SignInDeps,
+    http: httpx.AsyncClient,
+    opts: _RunOptions,
+    cdp: _Cdp,
+    registrations: _Registrations,
+    guard: Callable[[Awaitable[Any]], Awaitable[Any]],
+    stop: AbortSignal,
+    cookie_d: str,
+    workspaces: list[WorkspaceInfo],
+) -> SignInResult:
+    """The device-binding step after the cookie verified (spec §3.1)."""
+    if not opts.device_binding:
+        return SignInResult(cookie_d=cookie_d, workspaces=workspaces, device_binding="declined")
+    waited = 0.0
+    while registrations.latest is None and waited < deps.registration_grace:
+        await sleep(0.1, stop)
+        waited += 0.1
+        # Any call also pumps DevTools events (the registration header).
+        await guard(cdp.call("Storage.getCookies"))
+    reg = registrations.latest
+    if reg is None:
+        return SignInResult(cookie_d=cookie_d, workspaces=workspaces, device_binding="not_requested")
+    cookies = (await guard(cdp.call("Storage.getCookies"))).get("cookies")
+    try:
+        bound = await guard(
+            start_session(http, deps.metadata.user_agent, reg, {**_slack_cookies(cookies), "d": cookie_d}, signal=stop)
+        )
+    except GabrielError:
+        if stop.aborted:
+            raise
+        # Slack keeps a session whose registration failed unbound; it works with `d` alone.
+        return SignInResult(cookie_d=cookie_d, workspaces=workspaces, device_binding="failed")
+    return SignInResult(cookie_d=cookie_d, workspaces=workspaces, device_binding="bound", device_bound_session=bound)
 
 
 async def _within(seconds: float, awaitable: Awaitable[T]) -> T:
