@@ -254,7 +254,7 @@ class _ScopedFiles:
         await self._scope._check_write(
             "files.upload",
             _Target(channel=channel, thread_ts=thread_ts),
-            {"filename": filename, "channel": channel},
+            {"filename": filename, "channel": channel, "thread_ts": thread_ts, "intro_markdown": intro_markdown},
         )
         return await self._files.upload(
             filename,
@@ -281,7 +281,13 @@ class _ScopedFiles:
             "files.upload",
             _Target(channel=channel, thread_ts=thread_ts),
             _with_attribution(
-                {"filenames": [getattr(f, "filename", None) for f in files], "channel": channel}, attribution
+                {
+                    "filenames": [getattr(f, "filename", None) for f in files],
+                    "channel": channel,
+                    "thread_ts": thread_ts,
+                    "markdown": markdown,
+                },
+                attribution,
             ),
         )
         return await self._files.upload_many(

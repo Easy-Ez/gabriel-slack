@@ -125,6 +125,8 @@ class FilesHooks:
     echo_ts: Callable[[str, float], Awaitable[str | None]] | None = None
     #: Records a ts this client wrote (origin detection, scoped edits).
     note_sent_ts: Callable[[str], None] = lambda _ts: None
+    #: Records a thread this client wrote in, for recovery (spec §10.1 activity list).
+    note_thread_activity: Callable[[str, str], None] = lambda _c, _t: None
 
 
 def _share_ts_of(files: list[dict[str, Any]], channel: str) -> str | None:
@@ -157,11 +159,19 @@ class FilesApi:
         self,
         core: GabrielCore,
         h: Hydrator,
-        hooks: FilesHooks | None = None,
+        hooks: FilesHooks | Callable[[str], None] | None = None,
+        *,
+        on_client_msg_id: Callable[[str], None] | None = None,
     ) -> None:
         self._core = core
         self._h = h
-        self._hooks = hooks or FilesHooks()
+        # A bare callable (positional, or ``on_client_msg_id=``) is the earlier form of this
+        # argument: it only registered the share message's client_msg_id.
+        if isinstance(hooks, FilesHooks):
+            self._hooks = hooks
+        else:
+            note = hooks or on_client_msg_id
+            self._hooks = FilesHooks(note_client_msg_id=note) if note is not None else FilesHooks()
 
     async def upload(
         self,
@@ -195,6 +205,8 @@ class FilesApi:
                 }
             ]
         files, _ = await self._complete([{"id": file_id, "title": title or filename}], channel, thread_ts, blocks)
+        if channel and thread_ts:
+            self._hooks.note_thread_activity(channel, thread_ts)
         return to_file_info(files[0] if files else {"id": file_id, "name": filename})
 
     async def upload_many(
@@ -272,6 +284,8 @@ class FilesApi:
         infos = [to_file_info(by_id.get(ids[i]) or {"id": ids[i], "name": f.filename}) for i, f in enumerate(checked)]
         if not channel:
             return UploadManyResult(files=infos)
+        if thread_ts:
+            self._hooks.note_thread_activity(channel, thread_ts)
         ts = _share_ts_of(raw, channel)
         if ts is None and message_timeout > 0 and self._hooks.echo_ts is not None:
             ts = await self._hooks.echo_ts(client_msg_id, float(message_timeout))

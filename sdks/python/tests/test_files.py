@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from gabriel import MAX_FILES_PER_MESSAGE, AttributionPreset, GabrielClient, MessageCreatedEvent, UploadFile
+from gabriel.client.files import FilesApi
 from gabriel.client.scope import ScopePolicy, WritePolicy
 from gabriel.errors import GabrielError
 from harness import SELF, FakeSlack, make_client, message_frame, tick, until
@@ -310,3 +311,85 @@ async def test_scoped_upload_many(started: Started) -> None:
     slack.socket.deliver(message_frame())
     await until(lambda: len(results) == 2)
     assert results == ["thread:ok", "top-level:SCOPE_POLICY_VIOLATION"]
+
+
+async def _cold_reconnect(client: GabrielClient, slack: FakeSlack) -> None:
+    sockets = len(slack.sockets)
+    client.core.ws.mark_ready(False)
+    slack.socket.server_close(1006)  # no fast-reconnect ticket → cold reconnect
+    await until(lambda: len(slack.sockets) == sockets + 1, timeout=5.0, label="reconnect")
+
+
+async def test_threads_it_shares_into_join_the_recovery_activity_list(started: Started) -> None:
+    slack = uploading_slack(shares=True)
+    slack.on("conversations.replies", lambda _f, _n: {"ok": True, "has_more": False, "messages": []})
+    slack, client = await started(slack)
+    await client.files.upload_many(
+        pngs("a.png"), channel="C0GENERAL01", thread_ts="1800000001.000100", markdown="chart"
+    )
+    await client.files.upload("b.txt", "b", channel="C0GENERAL01", thread_ts="1800000002.000100")
+    await client.files.upload_many(pngs("c.png"), channel="C0GENERAL01", markdown="top level")
+
+    before = len(slack.calls_to("conversations.replies"))
+    await _cold_reconnect(client, slack)
+    await until(lambda: len(slack.calls_to("conversations.replies")) >= before + 2)
+    await tick(0.02)
+    fetched = sorted(c.fields["ts"] for c in slack.calls_to("conversations.replies")[before:])
+    assert fetched == ["1800000001.000100", "1800000002.000100"]
+
+
+async def test_approval_hook_sees_text_thread_and_file_names(started: Started) -> None:
+    slack, client = await started(uploading_slack(shares=True))
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    async def approval(action: str, params: dict[str, Any]) -> bool:
+        seen.append((action, params))
+        return "secret" not in (params.get("markdown") or "")
+
+    agent = client.scope(ScopePolicy(write=WritePolicy(disclosure_suffix="\n_ai_"), approval=approval))
+    await agent.files.upload_many(
+        pngs("a.png", "b.png"), channel="C0GENERAL01", thread_ts="1800000001.000100", markdown="chart"
+    )
+    await agent.files.upload(
+        "notes.txt", "hi", channel="C0GENERAL01", thread_ts="1800000001.000100", intro_markdown="notes"
+    )
+    assert seen == [
+        (
+            "files.upload",
+            {
+                "filenames": ["a.png", "b.png"],
+                "channel": "C0GENERAL01",
+                "thread_ts": "1800000001.000100",
+                "markdown": "chart",
+            },
+        ),
+        (
+            "files.upload",
+            {
+                "filename": "notes.txt",
+                "channel": "C0GENERAL01",
+                "thread_ts": "1800000001.000100",
+                "intro_markdown": "notes",
+            },
+        ),
+    ]
+
+    uploads = len(slack.uploads)
+    with pytest.raises(GabrielError) as info:
+        await agent.files.upload_many(pngs("a.png"), channel="C0GENERAL01", markdown="the secret")
+    assert info.value.code == "SCOPE_POLICY_VIOLATION"
+    assert len(slack.uploads) == uploads
+
+
+@pytest.mark.parametrize("form", ["positional", "keyword"])
+async def test_files_api_still_accepts_a_client_msg_id_callback(started: Started, form: str) -> None:
+    slack, client = await started()
+    ids: list[str] = []
+    hydrator = client._hydrator
+    api = (
+        FilesApi(client.core, hydrator, ids.append)
+        if form == "positional"
+        else FilesApi(client.core, hydrator, on_client_msg_id=ids.append)
+    )
+    await api.upload("a.txt", "a", channel="C0GENERAL01")
+    assert ids == [slack.calls_to("files.completeUpload")[0].fields["client_msg_id"]]

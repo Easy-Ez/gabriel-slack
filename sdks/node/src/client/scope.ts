@@ -206,7 +206,11 @@ export class ScopedClient {
     };
     this.files = {
       async upload(opts) {
-        await self.checkWrite("files.upload", { ...(opts.channel ? { channel: opts.channel } : {}), ...(opts.threadTs ? { threadTs: opts.threadTs } : {}) }, { filename: opts.filename, channel: opts.channel });
+        await self.checkWrite(
+          "files.upload",
+          { ...(opts.channel ? { channel: opts.channel } : {}), ...(opts.threadTs ? { threadTs: opts.threadTs } : {}) },
+          { filename: opts.filename, channel: opts.channel, threadTs: opts.threadTs, introMarkdown: opts.introMarkdown },
+        );
         const intro = withSuffix(opts.introMarkdown);
         return api.files.upload({ ...opts, ...(intro !== undefined ? { introMarkdown: intro } : {}) });
       },
@@ -214,7 +218,13 @@ export class ScopedClient {
         await self.checkWrite(
           "files.upload",
           { ...(opts.channel ? { channel: opts.channel } : {}), ...(opts.threadTs ? { threadTs: opts.threadTs } : {}) },
-          { filenames: (opts.files ?? []).map((f) => f?.filename), channel: opts.channel, ...(opts.attribution !== undefined ? { attribution: opts.attribution } : {}) },
+          {
+            filenames: (opts.files ?? []).map((f) => f?.filename),
+            channel: opts.channel,
+            threadTs: opts.threadTs,
+            markdown: opts.markdown,
+            ...(opts.attribution !== undefined ? { attribution: opts.attribution } : {}),
+          },
         );
         const md = withSuffix(opts.markdown);
         return api.files.uploadMany({ ...opts, ...(md !== undefined ? { markdown: md } : {}) });

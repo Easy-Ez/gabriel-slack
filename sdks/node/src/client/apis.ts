@@ -401,6 +401,8 @@ export interface FilesHooks {
   echoTs?(clientMsgId: string, timeoutMs: number): Promise<string | undefined>;
   /** Records a ts this client wrote (origin detection, scoped edits). */
   noteSentTs?(ts: string): void;
+  /** Records a thread this client wrote in, for recovery (spec §10.1 activity list). */
+  noteThreadActivity?(channel: string, threadTs: string): void;
 }
 
 const DEFAULT_MESSAGE_TIMEOUT_MS = 5_000;
@@ -422,11 +424,16 @@ function shareTsOf(files: Obj[], channel: string): string | undefined {
 }
 
 export class FilesApi {
+  private readonly hooks: FilesHooks;
+
   constructor(
     private readonly core: GabrielCore,
     private readonly h: Hydrator,
-    private readonly hooks: FilesHooks = {},
-  ) {}
+    /** Client hooks. A bare function is the earlier form of this argument and is taken as `noteClientMsgId`. */
+    hooks: FilesHooks | ((clientMsgId: string) => void) = {},
+  ) {
+    this.hooks = typeof hooks === "function" ? { noteClientMsgId: hooks } : hooks;
+  }
 
   /** Three-step upload: files.getUploadURL → POST bytes → files.completeUpload (shares if channel given). */
   async upload(opts: UploadOptions): Promise<FileInfo> {
@@ -438,6 +445,7 @@ export class FilesApi {
       ? [{ type: "rich_text", elements: [{ type: "rich_text_section", elements: [{ type: "text", text: opts.introMarkdown }] }] }]
       : undefined;
     const { files } = await this.complete([{ id: fileId, title: opts.title ?? file.filename }], channel, opts.threadTs, intro);
+    if (channel && opts.threadTs) this.hooks.noteThreadActivity?.(channel, opts.threadTs);
     return toFileInfo(files[0] ?? { id: fileId, name: file.filename });
   }
 
@@ -503,6 +511,7 @@ export class FilesApi {
     const byId = new Map(raw.map((f) => [s(f.id), f]));
     const infos = files.map((f, i) => toFileInfo(byId.get(ids[i]!) ?? { id: ids[i]!, name: f.filename }));
     if (!channel) return { files: infos };
+    if (threadTs) this.hooks.noteThreadActivity?.(channel, threadTs);
     const ts = shareTsOf(raw, channel) ?? (waitMs > 0 ? await this.hooks.echoTs?.(clientMsgId, waitMs) : undefined);
     if (ts) this.hooks.noteSentTs?.(ts);
     return { files: infos, channel, ...(ts ? { ts } : {}) };

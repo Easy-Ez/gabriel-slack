@@ -17,6 +17,24 @@ All notable changes to `gabriel-slack` are documented here. The format follows
   client's echo, waited for up to `messageTimeoutMs`, default 5000) and works with `chat.update` /
   `chat.delete`. Scoped views apply the disclosure suffix and refuse attribution overrides.
   `files.upload` is unchanged.
+  - **`ts` may be absent.** `files.completeUpload` often answers before sharing finishes (empty
+    `shares`), so `ts` usually comes from the echo, and it is not yet confirmed against a live
+    workspace that Slack's echo of a file share carries `client_msg_id`. If it does not, the call
+    waits the full `messageTimeoutMs` and returns no `ts`. Handle a missing `ts`; pass
+    `messageTimeoutMs: 0` to skip the wait.
+  - The approval hook of a scoped view gets action `files.upload` with
+    `{ filenames, channel, threadTs, markdown }` (no `filename`: a hook that checks file names should
+    read `filenames`).
+  - A share into a thread adds the thread to the recovery activity list, as `chat.send` does.
+  - Shares are not queued behind `chat.send` posts to the same channel: await a send before sharing
+    when the order matters.
+
+### Changed
+- Scoped `files.upload`: the approval hook's params also carry `threadTs` and `introMarkdown`.
+- `files.upload` into a thread adds the thread to the recovery activity list (spec §10.1 already
+  said "threads this client wrote in").
+- `FilesApi`'s third constructor argument is now a hooks object; a bare function is still accepted
+  and taken as the client_msg_id callback it was before.
 
 ## [0.9.1] - 2026-11-30
 

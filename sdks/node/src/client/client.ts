@@ -299,6 +299,7 @@ export class GabrielClient {
       // Without a socket no echo can arrive: answer from what was already seen instead of waiting.
       echoTs: (id, ms) => this.chat.echoTs(id, NO_ECHO_STATES.has(this.core.wsState) ? 0 : ms),
       noteSentTs: (ts) => this.registry.registerSentTs(ts),
+      noteThreadActivity: (channel, threadTs) => this.marks.watchThread(channel, threadTs),
     });
     this.search = new SearchApi(this.core, this.hydrator);
     this.reactions = new ReactionsApi(this.core);

@@ -509,6 +509,7 @@ class GabrielClient:
                     cmid, 0 if self.core.ws_state in _NO_ECHO_STATES else timeout
                 ),
                 note_sent_ts=self._registry.register_sent_ts,
+                note_thread_activity=self._marks.watch_thread,
             ),
         )
         self.search = SearchApi(self.core, self._hydrator)

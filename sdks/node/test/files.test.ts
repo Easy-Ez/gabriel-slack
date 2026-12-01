@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { GabrielClient } from "../src/client/client.js";
-import { MAX_FILES_PER_MESSAGE, type UploadFile } from "../src/client/apis.js";
+import { FilesApi, MAX_FILES_PER_MESSAGE, type UploadFile } from "../src/client/apis.js";
+import type { Hydrator } from "../src/client/hydrator.js";
 import { FakeSlack, SELF, makeClient, messageFrame, tick, until } from "./harness.js";
 
 const PAIMON = { name: "Paimon", role: "Assistant" } as const;
@@ -223,5 +224,63 @@ describe("scoped files.uploadMany", () => {
     slack.socket.deliver(messageFrame());
     await until(() => results.length === 2);
     expect(results).toEqual(["thread:ok", "top-level:SCOPE_POLICY_VIOLATION"]);
+  });
+});
+
+describe("files: threads, approval params, constructor", () => {
+  async function coldReconnect(client: GabrielClient, slack: FakeSlack): Promise<void> {
+    const sockets = slack.sockets.length;
+    client.core.ws.markReady(false);
+    slack.socket.serverClose(1006); // no fast-reconnect ticket → cold reconnect
+    await until(() => slack.sockets.length === sockets + 1, 5_000, "reconnect");
+  }
+
+  it("adds threads it shares into to the recovery activity list, like chat.send", async () => {
+    const slack = uploadingSlack({ shares: true });
+    slack.on("conversations.replies", () => ({ ok: true, has_more: false, messages: [] }));
+    const { client } = await started(slack);
+    await client.files.uploadMany({ channel: "C0GENERAL01", threadTs: "1800000001.000100", markdown: "chart", files: files("a.png") });
+    await client.files.upload({ filename: "b.txt", content: "b", channel: "C0GENERAL01", threadTs: "1800000002.000100" });
+    await client.files.uploadMany({ channel: "C0GENERAL01", markdown: "top level", files: files("c.png") });
+
+    const before = slack.callsTo("conversations.replies").length;
+    await coldReconnect(client, slack);
+    await until(() => slack.callsTo("conversations.replies").length >= before + 2);
+    await tick(20);
+    const fetched = slack.callsTo("conversations.replies").slice(before).map((c) => c.fields.ts).sort();
+    expect(fetched).toEqual(["1800000001.000100", "1800000002.000100"]);
+  });
+
+  it("shows the approval hook the text, thread and file names of both upload calls", async () => {
+    const { slack, client } = await started(uploadingSlack({ shares: true }));
+    const seen: Array<[string, unknown]> = [];
+    const agent = client.scope({
+      write: { disclosureSuffix: "\n_ai_" },
+      approval: async (action, params) => {
+        seen.push([action, params]);
+        return !(params as { markdown?: string }).markdown?.includes("secret");
+      },
+    });
+    await agent.files.uploadMany({ channel: "C0GENERAL01", threadTs: "1800000001.000100", markdown: "chart", files: files("a.png", "b.png") });
+    await agent.files.upload({ filename: "notes.txt", content: "hi", channel: "C0GENERAL01", threadTs: "1800000001.000100", introMarkdown: "notes" });
+    expect(seen).toEqual([
+      ["files.upload", { filenames: ["a.png", "b.png"], channel: "C0GENERAL01", threadTs: "1800000001.000100", markdown: "chart" }],
+      ["files.upload", { filename: "notes.txt", channel: "C0GENERAL01", threadTs: "1800000001.000100", introMarkdown: "notes" }],
+    ]);
+
+    const uploads = slack.uploads.length;
+    await expect(agent.files.uploadMany({ channel: "C0GENERAL01", markdown: "the secret", files: files("a.png") })).rejects.toMatchObject({
+      code: "SCOPE_POLICY_VIOLATION",
+    });
+    expect(slack.uploads.length).toBe(uploads);
+  });
+
+  it("still accepts the earlier constructor form: a client_msg_id callback", async () => {
+    const { slack, client } = await started();
+    const ids: string[] = [];
+    const hydrator = (client as unknown as { hydrator: Hydrator }).hydrator;
+    const api = new FilesApi(client.core, hydrator, (id) => ids.push(id));
+    await api.upload({ filename: "a.txt", content: "a", channel: "C0GENERAL01" });
+    expect(ids).toEqual([slack.callsTo("files.completeUpload")[0]!.fields.client_msg_id]);
   });
 });
