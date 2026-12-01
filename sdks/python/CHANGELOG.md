@@ -6,6 +6,8 @@ All notable changes to the Python SDK are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-01
+
 ### Added
 - `files.upload_many([UploadFile(...)], *, channel, thread_ts, markdown, attribution, message_timeout)`:
   up to 10 files (`MAX_FILES_PER_MESSAGE`) shared in **one** message, with optional Markdown shown
