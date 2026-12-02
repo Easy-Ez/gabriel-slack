@@ -247,10 +247,62 @@ export async function startSession(deps: DbscDeps, reg: RegistrationRequest, coo
   return { sessionId: cfg.session_identifier, refreshUrl: new URL(cfg.refresh_url, reg.url).toString(), privateKey, cookies: bound };
 }
 
+/** Result of asking the refresh endpoint for a challenge (the standard first step of a refresh). */
+export interface RefreshChallengeResult {
+  /** The challenge to sign, when the endpoint answered 403 + `Secure-Session-Challenge`. */
+  challenge?: SessionChallenge;
+  /** The renewed session, when the endpoint refreshed without asking for a proof. */
+  renewed?: DeviceBoundSession;
+  /** HTTP status of the answer. */
+  status: number;
+}
+
+function refreshHeaders(deps: DbscDeps, session: DeviceBoundSession & { refreshUrl: string; sessionId: string }, cookie: string): Record<string, string> {
+  return { ...dbscHeaders(deps, session.refreshUrl, cookie), "Sec-Secure-Session-Id": session.sessionId };
+}
+
+async function postRefresh(deps: DbscDeps, url: string, headers: Record<string, string>, signal?: AbortSignal): Promise<Response> {
+  try {
+    const resp = await deps.fetch(url, { method: "POST", redirect: "manual", headers, signal: signal ?? AbortSignal.timeout(15_000) });
+    await resp.body?.cancel().catch(() => {});
+    return resp;
+  } catch (err) {
+    throw new GabrielError("NETWORK_TIMEOUT", "device-bound session refresh failed", { cause: err });
+  }
+}
+
+/** The session with the bound cookies the response set, or `undefined` when it set none. */
+function withRenewedCookies(session: DeviceBoundSession, resp: Response, now: number): DeviceBoundSession | undefined {
+  const fresh = new Map(setCookies(resp.headers, now).map((c) => [c.name, c]));
+  const cookies = session.cookies.map((c) => fresh.get(c.name) ?? c);
+  const updated = cookies.some((c, i) => c !== session.cookies[i] && c.value !== "");
+  return updated ? { ...session, cookies: cookies.filter((c) => c.value !== "") } : undefined;
+}
+
+/**
+ * Standard first step of a refresh (W3C DBSC): `POST RefreshSession` with
+ * `Sec-Secure-Session-Id` and no proof. The server answers 403 + `Secure-Session-Challenge`
+ * (or refreshes right away). Any other answer leaves `challenge` and `renewed` unset; a 5xx
+ * throws `SERVER_ERROR`.
+ */
+export async function requestRefreshChallenge(deps: DbscDeps, session: DeviceBoundSession, cookie: string, signal?: AbortSignal): Promise<RefreshChallengeResult> {
+  if (!isRefreshable(session)) throw new GabrielError("INVALID_STATE", "this device-bound session has no signing key; sign in again");
+  const resp = await postRefresh(deps, session.refreshUrl, refreshHeaders(deps, session, cookie), signal);
+  if (resp.status >= 500) throw new GabrielError("SERVER_ERROR", `device-bound session refresh failed (HTTP ${resp.status})`);
+  if (resp.ok) {
+    const renewed = withRenewedCookies(session, resp, (deps.now ?? Date.now)());
+    return renewed ? { renewed, status: resp.status } : { status: resp.status };
+  }
+  const challenge = resp.status === 403 ? challengeFrom(resp.headers) : undefined;
+  if (challenge && challenge.sessionId !== undefined && challenge.sessionId !== session.sessionId) return { status: resp.status };
+  return challenge ? { challenge, status: resp.status } : { status: resp.status };
+}
+
 /**
  * Refreshes the bound cookies: `POST RefreshSession` with `Sec-Secure-Session-Id` and a proof
  * signed over `challenge`. `cookie` is the request's Cookie header (`d` plus the bound cookies
- * that have not expired). Returns the session with updated cookies.
+ * that have not expired). When the server answers 403 with a new challenge (the one signed was
+ * stale), it is signed and sent once more. Returns the session with updated cookies.
  */
 export async function refreshSession(
   deps: DbscDeps,
@@ -261,28 +313,19 @@ export async function refreshSession(
 ): Promise<DeviceBoundSession> {
   if (!isRefreshable(session)) throw new GabrielError("INVALID_STATE", "this device-bound session has no signing key; sign in again");
   const now = deps.now ?? Date.now;
-  let resp: Response;
-  try {
-    resp = await deps.fetch(session.refreshUrl, {
-      method: "POST",
-      redirect: "manual",
-      headers: {
-        ...dbscHeaders(deps, session.refreshUrl, cookie),
-        "Sec-Secure-Session-Id": session.sessionId,
-        "Secure-Session-Response": signProof(session.privateKey, challenge),
-      },
-      signal: signal ?? AbortSignal.timeout(15_000),
-    });
-  } catch (err) {
-    throw new GabrielError("NETWORK_TIMEOUT", "device-bound session refresh failed", { cause: err });
-  }
-  await resp.body?.cancel().catch(() => {});
-  if (!resp.ok) {
+  let current = challenge;
+  for (let attempt = 0; ; attempt++) {
+    const resp = await postRefresh(deps, session.refreshUrl, { ...refreshHeaders(deps, session, cookie), "Secure-Session-Response": signProof(session.privateKey, current) }, signal);
+    if (resp.ok) {
+      const renewed = withRenewedCookies(session, resp, now());
+      if (!renewed) throw new GabrielError("AUTH_DEAD", "device-bound session refresh set no new bound cookie");
+      return renewed;
+    }
+    const next = resp.status === 403 && attempt === 0 ? challengeFrom(resp.headers) : undefined;
+    if (next && next.challenge !== current && (next.sessionId === undefined || next.sessionId === session.sessionId)) {
+      current = next.challenge;
+      continue;
+    }
     throw new GabrielError(resp.status >= 500 ? "SERVER_ERROR" : "AUTH_DEAD", `device-bound session refresh rejected (HTTP ${resp.status})`);
   }
-  const fresh = new Map(setCookies(resp.headers, now()).map((c) => [c.name, c]));
-  const cookies = session.cookies.map((c) => fresh.get(c.name) ?? c);
-  const updated = cookies.some((c, i) => c !== session.cookies[i] && c.value !== "");
-  if (!updated) throw new GabrielError("AUTH_DEAD", "device-bound session refresh set no new bound cookie");
-  return { ...session, cookies: cookies.filter((c) => c.value !== "") };
 }

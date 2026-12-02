@@ -6,6 +6,12 @@ All notable changes to the Python SDK are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Device-bound session renewal follows the standard DBSC flow: the SDK asks `RefreshSession`
+  for a challenge (403 + `Secure-Session-Challenge`) and signs it, instead of first sending
+  `auth.test` without the bound cookie. That request remains the fallback when the refresh
+  endpoint gives no challenge. A proof over a stale challenge is retried once with the fresh one.
+
 ## [0.10.0] - 2026-12-01
 
 ### Added

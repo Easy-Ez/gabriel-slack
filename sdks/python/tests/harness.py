@@ -179,8 +179,14 @@ class FakeBinding:
     max_age_ms: int
     #: HTTP status the refresh endpoint answers with (200 = accept).
     refresh_status: int = 200
+    #: Successful renewals (a new bound cookie was issued).
     refreshes: int = 0
     challenges: set[str] = field(default_factory=set)
+    #: How the refresh endpoint answers a request without a proof: ``"challenge"`` (standard DBSC:
+    #: 403 + ``Secure-Session-Challenge``) or ``"400"`` (what an earlier live probe observed).
+    unproven_refresh: str = "challenge"
+    #: 403 + challenge answers sent by the Web API / EdgeAPI to requests without ``dbd``.
+    api_challenges: int = 0
 
 
 def _b64u_decode(data: str) -> bytes:
@@ -343,28 +349,42 @@ class FakeSlack:
         assert b is not None
         headers = {"content-type": "text/html"}
         if "dbd" not in cookies_of(cookie):
-            self._challenge_seq += 1
-            challenge = f"challenge-{self._challenge_seq}"
-            b.challenges.add(challenge)
-            headers["secure-session-challenge"] = f'"{challenge}";id="{b.session_id}"'
+            b.api_challenges += 1
+            headers["secure-session-challenge"] = self._issue_challenge()
         return httpx.Response(403, headers=headers, content=b"")
+
+    def _issue_challenge(self) -> str:
+        b = self.binding
+        assert b is not None
+        self._challenge_seq += 1
+        challenge = f"challenge-{self._challenge_seq}"
+        b.challenges.add(challenge)
+        return f'"{challenge}";id="{b.session_id}"'
 
     def _refresh(self, request: httpx.Request) -> httpx.Response:
         b = self.binding
         if b is None or request.headers.get("sec-secure-session-id") != b.session_id:
             return httpx.Response(400, text="failed")
-        b.refreshes += 1
         if b.refresh_status != 200:
             return httpx.Response(b.refresh_status, text="failed")
-        parts = (request.headers.get("secure-session-response") or "").split(".")
+        proof = request.headers.get("secure-session-response")
+        if not proof:
+            if b.unproven_refresh == "400":
+                return httpx.Response(400, text="failed")
+            return httpx.Response(403, headers={"secure-session-challenge": self._issue_challenge()})
+        parts = proof.split(".")
         if len(parts) != 3 or b.public_key is None:
             return httpx.Response(400, text="failed")
         jti = json.loads(_b64u_decode(parts[1])).get("jti")
-        if not isinstance(jti, str) or jti not in b.challenges:
+        if not isinstance(jti, str):
             return httpx.Response(400, text="failed")
+        if jti not in b.challenges:
+            # A proof over an unknown (stale or reused) challenge gets a fresh one, as DBSC servers do.
+            return httpx.Response(403, headers={"secure-session-challenge": self._issue_challenge()})
         b.challenges.discard(jti)
         if not verify_es256(b.public_key, f"{parts[0]}.{parts[1]}", parts[2]):
             return httpx.Response(400, text="failed")
+        b.refreshes += 1
         b.dbd = f"dbd-value-{b.refreshes}"
         b.expires_at = _now_ms() + b.max_age_ms
         headers = httpx.Headers(

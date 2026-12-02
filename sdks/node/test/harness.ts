@@ -78,9 +78,17 @@ export interface FakeBinding {
   /** Lifetime of a renewed cookie. */
   maxAgeMs: number;
   challenges: Set<string>;
+  /** Successful renewals (a new bound cookie was issued). */
   refreshes: number;
   /** HTTP status the refresh endpoint answers with (200 = accept). */
   refreshStatus: number;
+  /**
+   * How the refresh endpoint answers a request without a proof: `challenge` (standard DBSC:
+   * 403 + `Secure-Session-Challenge`) or `400` (what an earlier live probe observed).
+   */
+  unprovenRefresh: "challenge" | "400";
+  /** 403 + challenge answers sent by the Web API / EdgeAPI to requests without `dbd`. */
+  apiChallenges: number;
 }
 
 function cookiesOf(header: string | null | undefined): Record<string, string> {
@@ -130,6 +138,8 @@ export class FakeSlack {
       challenges: new Set(),
       refreshes: 0,
       refreshStatus: opts.refreshStatus ?? 200,
+      unprovenRefresh: "challenge",
+      apiChallenges: 0,
     };
     return { name: "dbd", value: this.binding.dbd, expiresAt };
   }
@@ -146,27 +156,40 @@ export class FakeSlack {
     const b = this.binding!;
     const headers: Record<string, string> = { "content-type": "text/html" };
     if (cookiesOf(cookie).dbd === undefined) {
-      const challenge = `challenge-${++this.challengeSeq}`;
-      b.challenges.add(challenge);
-      headers["secure-session-challenge"] = `"${challenge}";id="${b.sessionId}"`;
+      b.apiChallenges++;
+      headers["secure-session-challenge"] = this.issueChallenge();
     }
     return new Response("", { status: 403, headers });
+  }
+
+  private issueChallenge(): string {
+    const b = this.binding!;
+    const challenge = `challenge-${++this.challengeSeq}`;
+    b.challenges.add(challenge);
+    return `"${challenge}";id="${b.sessionId}"`;
   }
 
   private refresh(init: RequestInit | undefined): Response {
     const b = this.binding;
     const h = new Headers(init?.headers);
     if (!b || h.get("sec-secure-session-id") !== b.sessionId) return new Response("failed", { status: 400 });
-    b.refreshes++;
     if (b.refreshStatus !== 200) return new Response("failed", { status: b.refreshStatus });
-    const [head, payload, sig] = (h.get("secure-session-response") ?? "").split(".");
+    const proof = h.get("secure-session-response");
+    if (!proof) {
+      if (b.unprovenRefresh === "400") return new Response("failed", { status: 400 });
+      return new Response("", { status: 403, headers: { "secure-session-challenge": this.issueChallenge() } });
+    }
+    const [head, payload, sig] = proof.split(".");
     if (!head || !payload || !sig || !b.publicKey) return new Response("failed", { status: 400 });
     const { jti } = JSON.parse(Buffer.from(payload, "base64url").toString()) as { jti?: string };
+    // A proof over an unknown (stale or reused) challenge gets a fresh one, as DBSC servers do.
+    if (typeof jti === "string" && !b.challenges.has(jti)) return new Response("", { status: 403, headers: { "secure-session-challenge": this.issueChallenge() } });
     const ok =
       typeof jti === "string" &&
       b.challenges.delete(jti) &&
       verify("sha256", Buffer.from(`${head}.${payload}`), { key: createPublicKey({ key: b.publicKey, format: "jwk" }), dsaEncoding: "ieee-p1363" }, Buffer.from(sig, "base64url"));
     if (!ok) return new Response("failed", { status: 400 });
+    b.refreshes++;
     b.dbd = `dbd-value-${b.refreshes}`;
     b.expiresAt = Date.now() + b.maxAgeMs;
     const headers = new Headers({ "content-type": "text/html" });
