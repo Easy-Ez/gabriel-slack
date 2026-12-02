@@ -6,6 +6,8 @@ All notable changes to the Python SDK are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-02
+
 ### Changed
 - Device-bound session renewal follows the standard DBSC flow: the SDK asks `RefreshSession`
   for a challenge (403 + `Secure-Session-Challenge`) and signs it, instead of first sending
