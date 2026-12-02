@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createPublicKey, verify } from "node:crypto";
 import { BOUND_COOKIE_REFRESH_LEAD_MS, type AuthEvent } from "../src/core/auth.js";
 import { GabrielCore } from "../src/core/core.js";
-import { generateSessionKey, parseChallenge, parseRegistration, setCookies, signProof, type DeviceBoundSession } from "../src/core/dbsc.js";
+import { generateSessionKey, parseChallenge, parseRegistration, refreshSession, setCookies, signProof, type DeviceBoundSession } from "../src/core/dbsc.js";
 import { parseCurlForSession } from "../src/cli/session-store.js";
 import { scrubSecrets } from "../src/util/redact.js";
 import { COOKIE, ENDPOINTS, FakeSlack, until } from "./harness.js";
@@ -126,8 +126,29 @@ describe("device-bound sessions: HTTP (spec §3.1)", () => {
 
     await expect(core.callWebApi("auth.test")).resolves.toMatchObject({ ok: true });
     expect(slack.binding!.refreshes).toBe(1);
+    // Standard DBSC: the challenge came from the refresh endpoint, not from a request without dbd.
+    expect(slack.binding!.apiChallenges).toBe(0);
     expect(core.authManager.cookieHeader()).toBe(`d=${COOKIE}; dbd=dbd-value-1`);
     expect(seen).toEqual([expect.objectContaining({ type: "refreshed", trigger: "device_bound_session" })]);
+  });
+
+  it("falls back to a challenge from auth.test when the refresh endpoint does not give one", async () => {
+    const slack = new FakeSlack();
+    slack.on("auth.test", () => ({ ok: true }));
+    const core = makeCore(slack, boundSession(slack));
+    await core.initialize();
+    slack.binding!.unprovenRefresh = "400";
+    slack.binding!.expiresAt = Date.now() - 1;
+    await expect(core.callWebApi("auth.test")).resolves.toMatchObject({ ok: true });
+    expect(slack.binding!.refreshes).toBe(1);
+    expect(slack.binding!.apiChallenges).toBe(1);
+  });
+
+  it("signs the fresh challenge once when the one it signed was stale", async () => {
+    const slack = new FakeSlack();
+    const bound = boundSession(slack);
+    const renewed = await refreshSession({ fetch: slack.fetch as typeof fetch, userAgent: "test-agent" }, bound, `d=${COOKIE}`, "stale-challenge");
+    expect(renewed.cookies[0]!.value).toBe("dbd-value-1");
   });
 
   it("collapses concurrent rejections into one renewal", async () => {
@@ -157,6 +178,7 @@ describe("device-bound sessions: HTTP (spec §3.1)", () => {
     await core.initialize();
     expect(slack.binding!.refreshes).toBe(0);
     await until(() => slack.binding!.refreshes === 1, 3_000, "scheduled renewal");
+    expect(slack.binding!.apiChallenges).toBe(0);
     expect(core.authManager.boundCookieExpiresAt).toBeGreaterThan(Date.now() + 1_000_000);
   });
 

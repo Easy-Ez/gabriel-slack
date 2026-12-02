@@ -3,7 +3,7 @@ import { anySignal, Singleflight, sleep } from "../util/async.js";
 import type { Logger } from "../util/logger.js";
 import { silentLogger } from "../util/logger.js";
 import { redactSecret } from "../util/redact.js";
-import { boundExpiry, isRefreshable, refreshSession, challengeFrom, type DeviceBoundSession, type SessionChallenge } from "./dbsc.js";
+import { boundExpiry, challengeFrom, isRefreshable, refreshSession, requestRefreshChallenge, type DeviceBoundSession, type SessionChallenge } from "./dbsc.js";
 import type { ClientMetadata, Endpoints } from "./metadata.js";
 import type { FetchLike } from "./types.js";
 
@@ -383,17 +383,29 @@ export class AuthManager {
     }
     this.stateValue = "REFRESHING";
     try {
-      let challenge = given;
-      if (!challenge || (challenge.sessionId !== undefined && challenge.sessionId !== binding.sessionId)) challenge = await this.probeChallenge();
+      const dbsc = { fetch: this.deps.fetch, userAgent: this.deps.metadata.userAgent, now: this.now };
+      // A challenge Slack attached to a rejected request is used as is (spec §3.1).
+      let challenge = given && (given.sessionId === undefined || given.sessionId === binding.sessionId) ? given : undefined;
+      let renewed: DeviceBoundSession | undefined;
       if (!challenge) {
-        // Slack no longer asks for the bound cookie: the session is ordinary again.
-        this.logger.warn({ teamId: session.teamId }, "session is no longer device-bound");
-        this.binding = undefined;
-        this.bindingVersionValue++;
-        this.stateValue = "VALID";
-        return;
+        // Standard DBSC: ask the refresh endpoint, which answers 403 with a challenge.
+        const asked = await requestRefreshChallenge(dbsc, binding, this.cookieHeader());
+        renewed = asked.renewed;
+        challenge = asked.challenge;
       }
-      const renewed = await refreshSession({ fetch: this.deps.fetch, userAgent: this.deps.metadata.userAgent, now: this.now }, binding, this.cookieHeader(), challenge.challenge);
+      if (!renewed && !challenge) {
+        // Fallback: a request without the bound cookie is answered with a challenge.
+        challenge = await this.probeChallenge();
+        if (!challenge) {
+          // Slack no longer asks for the bound cookie: the session is ordinary again.
+          this.logger.warn({ teamId: session.teamId }, "session is no longer device-bound");
+          this.binding = undefined;
+          this.bindingVersionValue++;
+          this.stateValue = "VALID";
+          return;
+        }
+      }
+      renewed ??= await refreshSession(dbsc, binding, this.cookieHeader(), challenge!.challenge);
       this.binding = renewed;
       this.bindingVersionValue++;
       this.stateValue = "VALID";
@@ -411,8 +423,9 @@ export class AuthManager {
   }
 
   /**
-   * Asks Slack for a fresh challenge: a request without the bound cookie is answered with
-   * 403 + `Secure-Session-Challenge` when the session is device-bound, and normally otherwise.
+   * Fallback challenge source when the refresh endpoint gives none: a request without the bound
+   * cookie is answered with 403 + `Secure-Session-Challenge` when the session is device-bound,
+   * and normally otherwise.
    */
   private async probeChallenge(): Promise<SessionChallenge | undefined> {
     const { status, challenge } = await this.authTest(`d=${this.current().cookieD}`);

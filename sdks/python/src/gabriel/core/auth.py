@@ -29,6 +29,7 @@ from .dbsc import (
     challenge_from,
     is_refreshable,
     refresh_session,
+    request_refresh_challenge,
 )
 from .metadata import ClientMetadata, Endpoints
 
@@ -531,24 +532,44 @@ class AuthManager:
             raise GabrielError("AUTH_DEAD", "device-bound session refresh URL is not an https Slack URL; sign in again")
         self._state = "REFRESHING"
         try:
-            challenge = given
-            if challenge is None or (challenge.session_id is not None and challenge.session_id != binding.session_id):
-                challenge = await self._probe_challenge()
-            if challenge is None:
-                # Slack no longer asks for the bound cookie: the session is ordinary again.
-                self._logger.warn({"teamId": session.team_id}, "session is no longer device-bound")
-                self._binding = None
-                self._binding_version += 1
-                self._state = "VALID"
-                return
-            renewed = await refresh_session(
-                self._deps.http_client,
-                self._deps.metadata.user_agent,
-                binding,
-                self.cookie_header(),
-                challenge.challenge,
-                now_ms=self._now_ms,
+            # A challenge Slack attached to a rejected request is used as is (spec §3.1).
+            challenge = (
+                given
+                if given is not None and (given.session_id is None or given.session_id == binding.session_id)
+                else None
             )
+            renewed: DeviceBoundSession | None = None
+            if challenge is None:
+                # Standard DBSC: ask the refresh endpoint, which answers 403 with a challenge.
+                asked = await request_refresh_challenge(
+                    self._deps.http_client,
+                    self._deps.metadata.user_agent,
+                    binding,
+                    self.cookie_header(),
+                    now_ms=self._now_ms,
+                )
+                renewed = asked.renewed
+                challenge = asked.challenge
+            if renewed is None and challenge is None:
+                # Fallback: a request without the bound cookie is answered with a challenge.
+                challenge = await self._probe_challenge()
+                if challenge is None:
+                    # Slack no longer asks for the bound cookie: the session is ordinary again.
+                    self._logger.warn({"teamId": session.team_id}, "session is no longer device-bound")
+                    self._binding = None
+                    self._binding_version += 1
+                    self._state = "VALID"
+                    return
+            if renewed is None:
+                assert challenge is not None
+                renewed = await refresh_session(
+                    self._deps.http_client,
+                    self._deps.metadata.user_agent,
+                    binding,
+                    self.cookie_header(),
+                    challenge.challenge,
+                    now_ms=self._now_ms,
+                )
             self._binding = renewed
             self._binding_version += 1
             self._state = "VALID"

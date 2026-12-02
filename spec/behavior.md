@@ -66,12 +66,17 @@ answered, or fails, stays an ordinary session that works with `d` alone. SDKs MU
      expired or replaced `dbd` it carries no challenge.
    * The WebSocket handshake succeeds, then the gateway sends
      `{"type":"error","error":{"msg":"service not available","code":500}}` instead of `hello`.
-4. **Refresh.** `POST {refresh_url}` (resolved against the registration URL) with
-   `Sec-Secure-Session-Id: <session_identifier>`, the cookies, and
-   `Secure-Session-Response: <JWT>` (as above, without `jwk`) signed over a challenge. A challenge
-   is obtained from any request sent without `dbd` (the SDK uses `auth.test`). `200` sets a new
-   `dbd`; its lifetime is not reset to a fixed value, so renewals MUST be timed from the cookie's
-   own `Max-Age` / `Expires`. Without a challenge the endpoint answers `400`.
+4. **Refresh** (standard DBSC). `POST {refresh_url}` (resolved against the registration URL) with
+   `Sec-Secure-Session-Id: <session_identifier>` and the cookies, without a proof; the endpoint
+   answers `403` with `Secure-Session-Challenge`. Sign it (`Secure-Session-Response: <JWT>` as
+   above, without `jwk`) and send the request again. A challenge Slack already attached to a
+   rejected request (item 3) MAY be signed directly. If the signed request is answered `403` with
+   a new challenge (the signed one was stale), sign that once more. `200` sets a new `dbd`; its
+   lifetime is not reset to a fixed value, so renewals MUST be timed from the cookie's own
+   `Max-Age` / `Expires`.
+   * Fallback: if the refresh endpoint answers the unsigned request without a challenge (one probe
+     observed `400`), take the challenge from a request sent without `dbd` (the SDK uses
+     `auth.test`); if that request succeeds, the session is no longer bound.
 5. **SDK behavior.**
    * Renew the bound cookie before it expires (reference: 3 min ahead) and before opening a
      WebSocket when it is about to expire.

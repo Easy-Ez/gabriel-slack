@@ -384,6 +384,75 @@ async def start_session(
     )
 
 
+@dataclass(frozen=True)
+class RefreshChallengeResult:
+    """Result of asking the refresh endpoint for a challenge (the standard first step of a refresh)."""
+
+    status: int
+    #: The challenge to sign, when the endpoint answered 403 + ``Secure-Session-Challenge``.
+    challenge: SessionChallenge | None = None
+    #: The renewed session, when the endpoint refreshed without asking for a proof.
+    renewed: DeviceBoundSession | None = None
+
+
+def _refresh_headers(user_agent: str, session: DeviceBoundSession, cookie: str) -> dict[str, str]:
+    return {
+        **_dbsc_headers(user_agent, session.refresh_url or "", cookie),
+        "Sec-Secure-Session-Id": session.session_id or "",
+    }
+
+
+async def _post_refresh(http: httpx.AsyncClient, url: str, headers: dict[str, str]) -> httpx.Response:
+    try:
+        return await http.post(url, headers=headers, follow_redirects=False, timeout=_TIMEOUT)
+    except Exception as err:
+        raise GabrielError("NETWORK_TIMEOUT", "device-bound session refresh failed", cause=err) from err
+
+
+def _with_renewed_cookies(session: DeviceBoundSession, resp: httpx.Response, now: int) -> DeviceBoundSession | None:
+    fresh = {c.name: c for c in set_cookies(resp.headers, now)}
+    cookies = [fresh.get(c.name, c) for c in session.cookies]
+    if not any(c is not old and c.value for c, old in zip(cookies, session.cookies, strict=True)):
+        return None
+    return DeviceBoundSession(
+        cookies=[c for c in cookies if c.value],
+        session_id=session.session_id,
+        refresh_url=session.refresh_url,
+        private_key=session.private_key,
+    )
+
+
+def _require_refreshable(session: DeviceBoundSession) -> None:
+    if not is_refreshable(session) or session.refresh_url is None or session.private_key is None:
+        raise GabrielError("INVALID_STATE", "this device-bound session has no signing key; sign in again")
+
+
+async def request_refresh_challenge(
+    http: httpx.AsyncClient,
+    user_agent: str,
+    session: DeviceBoundSession,
+    cookie: str,
+    *,
+    now_ms: Callable[[], int] = _now_ms,
+) -> RefreshChallengeResult:
+    """Standard first step of a refresh (W3C DBSC): ``POST RefreshSession`` without a proof.
+
+    The server answers 403 + ``Secure-Session-Challenge`` (or refreshes right away). Any other
+    answer leaves ``challenge`` and ``renewed`` unset; a 5xx raises ``SERVER_ERROR``.
+    """
+    _require_refreshable(session)
+    resp = await _post_refresh(http, session.refresh_url or "", _refresh_headers(user_agent, session, cookie))
+    status = resp.status_code
+    if status >= 500:
+        raise GabrielError("SERVER_ERROR", f"device-bound session refresh failed (HTTP {status})")
+    if resp.is_success:
+        return RefreshChallengeResult(status=status, renewed=_with_renewed_cookies(session, resp, now_ms()))
+    challenge = challenge_from(resp.headers) if status == 403 else None
+    if challenge is not None and challenge.session_id is not None and challenge.session_id != session.session_id:
+        challenge = None
+    return RefreshChallengeResult(status=status, challenge=challenge)
+
+
 async def refresh_session(
     http: httpx.AsyncClient,
     user_agent: str,
@@ -396,35 +465,36 @@ async def refresh_session(
     """Refreshes the bound cookies: ``POST RefreshSession`` with ``Sec-Secure-Session-Id`` and a proof.
 
     ``cookie`` is the request's Cookie header (``d`` plus the bound cookies that have not
-    expired). Returns the session with updated cookies.
+    expired). When the server answers 403 with a new challenge (the one signed was stale), it is
+    signed and sent once more. Returns the session with updated cookies.
     """
-    if not is_refreshable(session) or session.refresh_url is None or session.private_key is None:
-        raise GabrielError("INVALID_STATE", "this device-bound session has no signing key; sign in again")
-    try:
-        resp = await http.post(
-            session.refresh_url,
-            headers={
-                **_dbsc_headers(user_agent, session.refresh_url, cookie),
-                "Sec-Secure-Session-Id": session.session_id or "",
-                "Secure-Session-Response": sign_proof(session.private_key, challenge),
+    _require_refreshable(session)
+    assert session.private_key is not None
+    current = challenge
+    for attempt in range(2):
+        resp = await _post_refresh(
+            http,
+            session.refresh_url or "",
+            {
+                **_refresh_headers(user_agent, session, cookie),
+                "Secure-Session-Response": sign_proof(session.private_key, current),
             },
-            follow_redirects=False,
-            timeout=_TIMEOUT,
         )
-    except Exception as err:
-        raise GabrielError("NETWORK_TIMEOUT", "device-bound session refresh failed", cause=err) from err
-    if not resp.is_success:
+        if resp.is_success:
+            renewed = _with_renewed_cookies(session, resp, now_ms())
+            if renewed is None:
+                raise GabrielError("AUTH_DEAD", "device-bound session refresh set no new bound cookie")
+            return renewed
+        nxt = challenge_from(resp.headers) if resp.status_code == 403 and attempt == 0 else None
+        if (
+            nxt is not None
+            and nxt.challenge != current
+            and (nxt.session_id is None or nxt.session_id == session.session_id)
+        ):
+            current = nxt.challenge
+            continue
         raise GabrielError(
             "SERVER_ERROR" if resp.status_code >= 500 else "AUTH_DEAD",
             f"device-bound session refresh rejected (HTTP {resp.status_code})",
         )
-    fresh = {c.name: c for c in set_cookies(resp.headers, now_ms())}
-    cookies = [fresh.get(c.name, c) for c in session.cookies]
-    if not any(c is not old and c.value for c, old in zip(cookies, session.cookies, strict=True)):
-        raise GabrielError("AUTH_DEAD", "device-bound session refresh set no new bound cookie")
-    return DeviceBoundSession(
-        cookies=[c for c in cookies if c.value],
-        session_id=session.session_id,
-        refresh_url=session.refresh_url,
-        private_key=session.private_key,
-    )
+    raise GabrielError("AUTH_DEAD", "device-bound session refresh rejected")

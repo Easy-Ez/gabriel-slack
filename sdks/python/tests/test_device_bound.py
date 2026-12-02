@@ -22,6 +22,7 @@ from gabriel.core.dbsc import (
     parse_challenge,
     parse_registration,
     public_jwk,
+    refresh_session,
     set_cookies,
     sign_proof,
 )
@@ -211,8 +212,31 @@ async def test_renews_a_rejected_bound_cookie_and_replays(slack: FakeSlack, make
 
     assert (await core.call_web_api("auth.test"))["ok"] is True
     assert slack.binding.refreshes == 1
+    # Standard DBSC: the challenge came from the refresh endpoint, not from a request without dbd.
+    assert slack.binding.api_challenges == 0
     assert core.auth_manager.cookie_header() == f"d={COOKIE}; dbd=dbd-value-1"
     assert len(seen) == 1 and isinstance(seen[0], AuthRefreshed) and seen[0].trigger == "device_bound_session"
+
+
+async def test_falls_back_to_a_challenge_from_auth_test_when_the_refresh_endpoint_gives_none(
+    slack: FakeSlack, make_core: MakeCore
+) -> None:
+    slack.on("auth.test", ok)
+    core = core_for(make_core, slack, bound_session(slack))
+    await core.initialize()
+    assert slack.binding is not None
+    slack.binding.unproven_refresh = "400"
+    slack.binding.expires_at = now_ms() - 1
+    assert (await core.call_web_api("auth.test"))["ok"] is True
+    assert slack.binding.refreshes == 1
+    assert slack.binding.api_challenges == 1
+
+
+async def test_signs_the_fresh_challenge_once_when_the_one_it_signed_was_stale(slack: FakeSlack) -> None:
+    bound = bound_session(slack)
+    async with httpx.AsyncClient(transport=slack.transport) as http:
+        renewed = await refresh_session(http, "test-agent", bound, f"d={COOKIE}", "stale-challenge")
+    assert renewed.cookies[0].value == "dbd-value-1"
 
 
 async def test_collapses_concurrent_rejections_into_one_renewal(slack: FakeSlack, make_core: MakeCore) -> None:
@@ -240,6 +264,7 @@ async def test_renews_the_bound_cookie_ahead_of_its_expiry(slack: FakeSlack, mak
     await core.initialize()
     assert slack.binding is not None and slack.binding.refreshes == 0
     await until(lambda: slack.binding is not None and slack.binding.refreshes == 1, 3.0, "scheduled renewal")
+    assert slack.binding is not None and slack.binding.api_challenges == 0
     exp = core.auth_manager.bound_cookie_expires_at
     assert exp is not None and exp > now_ms() + 1_000_000
 
