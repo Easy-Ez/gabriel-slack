@@ -33,7 +33,7 @@ import { Hydrator, type HydrationResult } from "./hydrator.js";
 import { attachLLMContext } from "./llm-context.js";
 import { LoopBreaker, SelfRegistry } from "./origin.js";
 import { PresenceApi } from "./presence.js";
-import { WatermarkTracker, fetchThreadReplies, recoverGap } from "./recovery.js";
+import { WatermarkTracker, fetchThreadReplies, recoverGap, selectExtraThreads, type ExtraThread } from "./recovery.js";
 import { ScopedClient, type ScopePolicy } from "./scope.js";
 import type { StreamController } from "./stream.js";
 import { UnreadCursorGuard } from "./unread.js";
@@ -86,7 +86,26 @@ export interface RecoveryOptions {
   threadReplyGraceMs?: number;
   /** Max realtime frames buffered while resyncing (default 10000). */
   resyncBufferLimit?: number;
+  /**
+   * Extra threads to read once during a blocking recovery (`cold_resync` / `overflow`), e.g. old
+   * threads this client never took part in. Called once per such recovery, never for
+   * `fast_reconnect_reconcile`. Replies with `ts > after` are delivered as backfill with the rest
+   * of the recovery, before `connection.ready`. Read only (`conversations.replies`); the threads
+   * are not watched and no watermark is stored for them. Threads already watched are skipped.
+   * Errors and timeouts are logged and treated as an empty list.
+   */
+  extraThreads?: (ctx: ExtraThreadsContext) => ExtraThread[] | Promise<ExtraThread[]>;
+  /** Extra threads read per recovery; more are cut off and `connection.gap.truncated` is set (default 200). */
+  maxExtraThreads?: number;
+  /** Time `extraThreads` may take before it counts as an empty list (default 5000ms). */
+  extraThreadsTimeoutMs?: number;
 }
+
+export interface ExtraThreadsContext {
+  cause: "cold_resync" | "overflow";
+}
+
+export type { ExtraThread };
 
 export interface GabrielClientOptions {
   auth: AuthOptions;
@@ -189,7 +208,10 @@ export class GabrielClient {
     maxPagesPerChannel: number;
     resyncBufferLimit: number;
     threadReplyGraceMs: number;
+    maxExtraThreads: number;
+    extraThreadsTimeoutMs: number;
   };
+  private readonly extraThreads: RecoveryOptions["extraThreads"];
   private inflightEvents = 0;
   private helloEpoch = 0;
   private readonly completed = new WeakSet<Draft>();
@@ -206,6 +228,8 @@ export class GabrielClient {
   private readonly doneCallbacks = new WeakMap<Draft, () => void>();
   /** Drafts fetched directly from a thread: they move only the thread watermark. */
   private readonly threadOnlyDrafts = new WeakSet<Draft>();
+  /** Drafts read once from `recovery.extraThreads`: they move no watermark at all. */
+  private readonly untrackedDrafts = new WeakSet<Draft>();
   /** "channel:threadTs" → tail of the serialized fetches of that thread. */
   private readonly threadFetches = new Map<string, Promise<unknown>>();
   /** "channel:threadTs" → pending `message_replied` fallback (newest reply announced). */
@@ -257,7 +281,10 @@ export class GabrielClient {
       maxPagesPerChannel: options.recovery?.maxPagesPerChannel ?? 10,
       resyncBufferLimit: options.recovery?.resyncBufferLimit ?? 10_000,
       threadReplyGraceMs: options.recovery?.threadReplyGraceMs ?? 2_000,
+      maxExtraThreads: options.recovery?.maxExtraThreads ?? 200,
+      extraThreadsTimeoutMs: options.recovery?.extraThreadsTimeoutMs ?? 5_000,
     };
+    this.extraThreads = options.recovery?.extraThreads;
     this.preloadUsergroups = options.hydration?.preloadUsergroups ?? true;
     this.executor = new KeyedExecutor<Routed>({
       globalConcurrency: c.globalConcurrency ?? 32,
@@ -629,7 +656,7 @@ export class GabrielClient {
     if (draft.dedupe) this.seen.set(eventId, true);
     this.inflightEvents++;
     const threadTs = this.threadOfDraft(draft);
-    if (draft.createdTs && draft.channelId) this.marks.begin(draft.channelId, draft.createdTs, threadTs, this.threadOnlyDrafts.has(draft));
+    if (this.movesMarks(draft)) this.marks.begin(draft.channelId, draft.createdTs, threadTs, this.threadOnlyDrafts.has(draft));
     const hydration = this.hydrator.hydrate(draft, this.opts.hydrateBudgetMs);
     const lane = draft.laneKey;
     const prev = this.lanes.get(lane) ?? Promise.resolve();
@@ -654,6 +681,10 @@ export class GabrielClient {
     done();
   }
 
+  private movesMarks(draft: Draft): draft is Draft & { createdTs: string; channelId: string } {
+    return !!draft.createdTs && !!draft.channelId && !this.untrackedDrafts.has(draft);
+  }
+
   private threadOfDraft(draft: Draft): string | undefined {
     const evt = draft.event as { thread?: { rootTs: string } | null };
     return evt.thread?.rootTs;
@@ -661,7 +692,7 @@ export class GabrielClient {
 
   private overflow(draft: Draft): void {
     this.metrics.increment("events_dropped_total", { type: draft.event.type });
-    if (draft.createdTs && draft.channelId) this.marks.pin(draft.channelId, draft.createdTs, this.threadOfDraft(draft), this.threadOnlyDrafts.has(draft));
+    if (this.movesMarks(draft)) this.marks.pin(draft.channelId, draft.createdTs, this.threadOfDraft(draft), this.threadOnlyDrafts.has(draft));
     this.seen.delete(draft.event.eventId);
     this.settle(draft);
     this.emitGuard({
@@ -676,14 +707,14 @@ export class GabrielClient {
     if (this.completed.has(draft)) return;
     this.completed.add(draft);
     this.inflightEvents = Math.max(0, this.inflightEvents - 1);
-    if (draft.createdTs && draft.channelId) this.marks.complete(draft.channelId, draft.createdTs, this.threadOfDraft(draft), this.threadOnlyDrafts.has(draft));
+    if (this.movesMarks(draft)) this.marks.complete(draft.channelId, draft.createdTs, this.threadOfDraft(draft), this.threadOnlyDrafts.has(draft));
     this.settle(draft);
   }
 
   private route(draft: Draft, hydration: HydrationResult): void {
     const evt = draft.event;
     if (this.stopping && !evt.type.startsWith("auth.") && !evt.type.startsWith("connection.")) {
-      if (draft.createdTs && draft.channelId) this.marks.pin(draft.channelId, draft.createdTs, this.threadOfDraft(draft), this.threadOnlyDrafts.has(draft));
+      if (this.movesMarks(draft)) this.marks.pin(draft.channelId, draft.createdTs, this.threadOfDraft(draft), this.threadOnlyDrafts.has(draft));
       this.completed.add(draft);
       this.inflightEvents = Math.max(0, this.inflightEvents - 1);
       this.settle(draft);
@@ -1137,11 +1168,18 @@ export class GabrielClient {
   /** Returns true when the gap was fully recovered. */
   private async runRecovery(cause: "fast_reconnect_reconcile" | "cold_resync" | "overflow", blocking: boolean): Promise<boolean> {
     try {
-      const { frames, gap } = await recoverGap(this.core, this.channels, this.marks, { maxPagesPerChannel: this.opts.maxPagesPerChannel, logger: this.logger });
+      const extraThreads = cause === "fast_reconnect_reconcile" ? undefined : await this.resolveExtraThreads(cause);
+      const { frames, untracked, gap } = await recoverGap(this.core, this.channels, this.marks, {
+        maxPagesPerChannel: this.opts.maxPagesPerChannel,
+        logger: this.logger,
+        ...(extraThreads ? { extraThreads } : {}),
+      });
       const drafts: Draft[] = [];
       for (const frame of frames) {
         const draft = normalizeFrame(frame, this.normalizeContext("backfill"));
-        if (draft) drafts.push(draft);
+        if (!draft) continue;
+        if (untracked.has(frame)) this.untrackedDrafts.add(draft);
+        drafts.push(draft);
       }
       // One shared lookup for the whole batch: every draft's per-event budget starts at the same
       // instant, so a cold cache would otherwise time all of them out together.
@@ -1154,7 +1192,7 @@ export class GabrielClient {
       }
       if (late.length && this.resyncBuffer) this.resyncBuffer.push(...late);
       for (const ch of gap.channelsRecovered) this.marks.unpinAll(ch);
-      if (gap.recoveredCount > 0 || !gap.recovered) {
+      if (gap.recoveredCount > 0 || !gap.recovered || gap.truncated) {
         this.emitSynthetic({ type: "connection.gap", eventId: this.syntheticId("connection.gap"), cause, ...gap }, "__connection__");
       }
       return gap.recovered;
@@ -1162,6 +1200,24 @@ export class GabrielClient {
       this.logger.warn({ err: String(err), cause }, "gap recovery failed");
       return false;
     }
+  }
+
+  /** Asks `recovery.extraThreads` for threads to read once. Never throws. */
+  private async resolveExtraThreads(cause: ExtraThreadsContext["cause"]): Promise<{ threads: ExtraThread[]; truncated: boolean } | undefined> {
+    const fn = this.extraThreads;
+    if (!fn || this.opts.maxExtraThreads <= 0) return undefined;
+    let raw: unknown;
+    try {
+      raw = await withTimeout(
+        Promise.resolve().then(() => fn({ cause })),
+        this.opts.extraThreadsTimeoutMs,
+        () => new GabrielError("NETWORK_TIMEOUT", `recovery.extraThreads did not answer within ${this.opts.extraThreadsTimeoutMs}ms`),
+      );
+    } catch (err) {
+      this.logger.warn({ err: String(err), cause }, "recovery.extraThreads failed; recovering without extra threads");
+      return undefined;
+    }
+    return selectExtraThreads(raw, this.marks, this.opts.maxExtraThreads, this.logger);
   }
 
   private emitReady(fastReconnect: boolean, degraded: boolean): void {

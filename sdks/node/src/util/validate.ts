@@ -18,6 +18,10 @@ export function assertChannelId(value: unknown, field = "channel"): string {
   return value;
 }
 
+export function isChannelId(value: unknown): value is string {
+  return typeof value === "string" && CHANNEL_ID.test(value);
+}
+
 export function assertUserId(value: unknown, field = "userId"): string {
   if (typeof value !== "string" || !USER_ID.test(value)) fail(field, value, "a user ID (U…/W…)");
   return value;

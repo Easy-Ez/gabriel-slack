@@ -4,7 +4,7 @@ import type { ConnectionGapEvent } from "../events/types.js";
 import type { StateStore } from "../state/store.js";
 import { GabrielError } from "../errors.js";
 import type { Logger } from "../util/logger.js";
-import { compareTs, isTs, maxTs } from "../util/validate.js";
+import { compareTs, isChannelId, isTs, maxTs } from "../util/validate.js";
 import type { ChannelsApi } from "./apis.js";
 
 interface Lane {
@@ -318,8 +318,70 @@ export async function fetchThreadReplies(
 
 export interface RecoveryResult {
   frames: RawWsFrame[];
+  /** Frames fetched from extra threads: delivered once, never moving a watermark. */
+  untracked: WeakSet<RawWsFrame>;
   gap: Omit<ConnectionGapEvent, "type" | "eventId" | "cause">;
 }
+
+/** A thread to read once during a blocking recovery: replies with `ts > after`. */
+export interface ExtraThread {
+  channel: string;
+  threadTs: string;
+  after: string;
+}
+
+/**
+ * Validates the threads returned by `recovery.extraThreads` (spec/behavior.md §10.3): drops
+ * malformed entries and threads already watched, merges duplicates (the older `after` wins),
+ * and keeps at most `max`.
+ */
+export function selectExtraThreads(
+  raw: unknown,
+  marks: WatermarkTracker,
+  max: number,
+  logger: Logger,
+): { threads: ExtraThread[]; truncated: boolean } {
+  if (!Array.isArray(raw)) {
+    if (raw !== undefined && raw !== null) logger.warn({}, "recovery.extraThreads did not return an array; ignored");
+    return { threads: [], truncated: false };
+  }
+  const byKey = new Map<string, ExtraThread>();
+  let invalid = 0;
+  for (const item of raw as unknown[]) {
+    const t = item as Partial<ExtraThread> | null;
+    if (!t || typeof t !== "object" || !isChannelId(t.channel) || !isTs(t.threadTs) || !isTs(t.after)) {
+      invalid++;
+      continue;
+    }
+    if (marks.isThreadWatched(t.channel, t.threadTs)) continue; // recovered from its own watermark
+    const key = `${t.channel}:${t.threadTs}`;
+    const prev = byKey.get(key);
+    if (!prev || compareTs(t.after, prev.after) < 0) byKey.set(key, { channel: t.channel, threadTs: t.threadTs, after: t.after });
+  }
+  if (invalid > 0) logger.warn({ invalid }, "recovery.extraThreads returned invalid entries; dropped");
+  const all = [...byKey.values()];
+  const limit = Math.max(0, Math.floor(max));
+  if (all.length <= limit) return { threads: all, truncated: false };
+  logger.warn({ requested: all.length, limit }, "recovery.extraThreads exceeds maxExtraThreads; truncated");
+  return { threads: all.slice(0, limit), truncated: true };
+}
+
+/** Runs `fn` over `items` with at most `limit` calls in flight; results keep the input order. */
+async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
+/** Extra threads fetched at once during a recovery. */
+const EXTRA_THREAD_CONCURRENCY = 3;
 
 /**
  * Gap recovery: `client.counts` → per-channel `conversations.history(oldest=wm)`
@@ -330,9 +392,10 @@ export async function recoverGap(
   core: GabrielCore,
   channels: ChannelsApi,
   marks: WatermarkTracker,
-  opts: { maxPagesPerChannel: number; logger: Logger },
+  opts: { maxPagesPerChannel: number; logger: Logger; extraThreads?: { threads: ExtraThread[]; truncated: boolean } },
 ): Promise<RecoveryResult> {
   const frames: RawWsFrame[] = [];
+  const untracked = new WeakSet<RawWsFrame>();
   const gap: RecoveryResult["gap"] = {
     recovered: true,
     recoveredCount: 0,
@@ -342,17 +405,21 @@ export async function recoverGap(
     unrecovered: [],
   };
   const wms = marks.channelWatermarks();
-  if (wms.size === 0 && marks.threadWatermarks().length === 0) return { frames, gap };
+  const tracked = wms.size > 0 || marks.threadWatermarks().length > 0;
+  const extra = opts.extraThreads ?? { threads: [], truncated: false };
+  if (!tracked && extra.threads.length === 0) return { frames, untracked, gap };
 
   let latestByChannel = new Map<string, string>();
-  try {
-    const counts = await core.callWebApi<Record<string, Array<{ id?: string; latest?: string }>>>("client.counts", {}, { reason: "gabriel-gap-recovery" });
-    for (const group of ["channels", "mpims", "ims"]) {
-      for (const c of counts[group] ?? []) if (c.id && c.latest && isTs(c.latest)) latestByChannel.set(c.id, c.latest);
+  if (tracked) {
+    try {
+      const counts = await core.callWebApi<Record<string, Array<{ id?: string; latest?: string }>>>("client.counts", {}, { reason: "gabriel-gap-recovery" });
+      for (const group of ["channels", "mpims", "ims"]) {
+        for (const c of counts[group] ?? []) if (c.id && c.latest && isTs(c.latest)) latestByChannel.set(c.id, c.latest);
+      }
+    } catch (err) {
+      opts.logger.warn({ err: String(err) }, "client.counts failed; probing every tracked channel");
+      latestByChannel = new Map();
     }
-  } catch (err) {
-    opts.logger.warn({ err: String(err) }, "client.counts failed; probing every tracked channel");
-    latestByChannel = new Map();
   }
 
   let minFrom: string | undefined;
@@ -398,10 +465,33 @@ export async function recoverGap(
     }
   }
 
+  // Extra threads (read once, not watched): never moving a watermark, so they are fetched after
+  // the tracked ranges and skip replies those ranges already returned (e.g. broadcasts).
+  if (extra.truncated) gap.truncated = true;
+  const have = new Set(frames.map((f) => `${String(f.channel)}:${String(f.ts)}`));
+  const results = await mapLimit(extra.threads, EXTRA_THREAD_CONCURRENCY, (t) =>
+    fetchThreadReplies(core, { channel: t.channel, threadTs: t.threadTs, wm: t.after }, opts.maxPagesPerChannel),
+  );
+  extra.threads.forEach((t, i) => {
+    const res = results[i]!;
+    for (const f of res.frames) {
+      const key = `${t.channel}:${String(f.ts)}`;
+      if (have.has(key)) continue;
+      have.add(key);
+      untracked.add(f);
+      frames.push(f);
+    }
+    if (res.frames.length > 0 && (!res.failure || res.failure === "page_limit")) gap.threadsRecovered.push({ channel: t.channel, threadTs: t.threadTs });
+    if (res.failure) {
+      if (res.failure === "page_limit") gap.truncated = true;
+      gap.unrecovered.push({ channel: t.channel, threadTs: t.threadTs, fromTs: t.after, reason: res.failure });
+    }
+  });
+
   frames.sort((a, b) => compareTs(String(a.ts), String(b.ts)));
   gap.recoveredCount = frames.length;
   gap.recovered = gap.unrecovered.length === 0;
   if (minFrom) gap.fromTs = minFrom;
   if (maxTo) gap.toTs = maxTo;
-  return { frames, gap };
+  return { frames, untracked, gap };
 }

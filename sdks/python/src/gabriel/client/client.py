@@ -42,7 +42,7 @@ from ..events.types import (
 )
 from ..markdown.attribution import AttributionOverride, DefaultAttribution, validate_attribution
 from ..state.store import MemoryStateStore, StateStore
-from ..util.aio import AbortController, AbortSignal, spawn
+from ..util.aio import AbortController, AbortSignal, spawn, with_timeout
 from ..util.logger import Logger, stdlib_logger
 from ..util.lru import LruCache
 from ..util.validate import compare_ts, is_subteam_id, is_ts
@@ -76,7 +76,16 @@ from .files import FilesApi, FilesHooks
 from .hydrator import HydrationResult, Hydrator, UsergroupRecord
 from .origin import LoopBreaker, SelfRegistry
 from .presence import PresenceApi
-from .recovery import ThreadWatermark, WatermarkTracker, fetch_thread_replies, recover_gap
+from .recovery import (
+    ExtraThreadsContext,
+    ExtraThreadSelection,
+    ExtraThreadsProvider,
+    ThreadWatermark,
+    WatermarkTracker,
+    fetch_thread_replies,
+    recover_gap,
+    select_extra_threads,
+)
 from .scope import ScopedClient, ScopePolicy
 from .stream import StreamController
 from .unread import UnreadCursorGuard
@@ -139,6 +148,20 @@ class RecoveryOptions:
     thread_reply_grace: float = 2.0
     #: Max realtime frames buffered while resyncing (default 10000).
     resync_buffer_limit: int = 10_000
+    #: Extra threads to read once during a blocking recovery (``cold_resync`` / ``overflow``), e.g.
+    #: old threads this client never took part in. Called once per such recovery, never for
+    #: ``fast_reconnect_reconcile``; may be sync or async and returns :class:`ExtraThread` items
+    #: (or mappings with ``channel`` / ``thread_ts`` / ``after``). Replies with ``ts > after`` are
+    #: delivered as backfill with the rest of the recovery, before ``connection.ready``. Read only
+    #: (``conversations.replies``); the threads are not watched and no watermark is stored for
+    #: them. Threads already watched are skipped. Errors and timeouts are logged and treated as an
+    #: empty list.
+    extra_threads: ExtraThreadsProvider | None = None
+    #: Extra threads read per recovery; more are cut off and ``connection.gap.truncated`` is set
+    #: (default 200).
+    max_extra_threads: int = 200
+    #: Seconds ``extra_threads`` may take before it counts as an empty list (default 5.0).
+    extra_threads_timeout: float = 5.0
 
 
 @dataclass(kw_only=True, slots=True)
@@ -451,6 +474,9 @@ class GabrielClient:
         self._max_pages_per_channel = r.max_pages_per_channel
         self._resync_buffer_limit = r.resync_buffer_limit
         self._thread_reply_grace = r.thread_reply_grace
+        self._extra_threads = r.extra_threads
+        self._max_extra_threads = r.max_extra_threads
+        self._extra_threads_timeout = r.extra_threads_timeout
         self._preload_usergroups = h.preload_usergroups
 
         self._executor: KeyedExecutor[_Routed] = KeyedExecutor(
@@ -548,6 +574,9 @@ class GabrielClient:
         self._done_futures: dict[int, asyncio.Future[None]] = {}
         #: id(draft) of drafts fetched directly from a thread: they move only the thread watermark.
         self._thread_only: set[int] = set()
+        #: id(draft) → draft read once from ``recovery.extra_threads``: it moves no watermark at all.
+        #: Holding the draft keeps its id from being reused while it is listed.
+        self._untracked: dict[int, Draft] = {}
         #: "channel:thread_ts" → tail of the serialized fetches of that thread.
         self._thread_fetches: dict[str, asyncio.Future[Any]] = {}
         #: "channel:thread_ts" → pending ``message_replied`` fallback and the newest reply announced.
@@ -1054,6 +1083,7 @@ class GabrielClient:
             return True
         event_id = draft.event.event_id
         if draft.dedupe and self._seen.has(event_id):
+            self._untracked.pop(id(draft), None)
             return False
         if self._inflight_events >= self._max_inflight_events:
             self._overflow(draft)
@@ -1062,7 +1092,8 @@ class GabrielClient:
             self._seen.set(event_id, True)
         self._begin(draft)
         thread_ts = self._thread_of_draft(draft)
-        if draft.created_ts and draft.channel_id:
+        if self._moves_marks(draft):
+            assert draft.channel_id and draft.created_ts
             self._marks.begin(draft.channel_id, draft.created_ts, thread_ts, id(draft) in self._thread_only)
         hydration = asyncio.ensure_future(self._hydrator.hydrate(draft, self._hydrate_budget))
 
@@ -1077,8 +1108,12 @@ class GabrielClient:
         self._chain(draft.lane_key, step)
         return True
 
+    def _moves_marks(self, draft: Draft) -> bool:
+        return bool(draft.created_ts and draft.channel_id) and id(draft) not in self._untracked
+
     def _settle(self, draft: Draft) -> None:
         self._thread_only.discard(id(draft))
+        self._untracked.pop(id(draft), None)
         fut = self._done_futures.pop(id(draft), None)
         if fut is not None and not fut.done():
             fut.set_result(None)
@@ -1100,7 +1135,8 @@ class GabrielClient:
 
     def _overflow(self, draft: Draft) -> None:
         self._metrics.increment("events_dropped_total", {"type": draft.event.type})
-        if draft.created_ts and draft.channel_id:
+        if self._moves_marks(draft):
+            assert draft.channel_id and draft.created_ts
             self._marks.pin(
                 draft.channel_id, draft.created_ts, self._thread_of_draft(draft), id(draft) in self._thread_only
             )
@@ -1115,7 +1151,8 @@ class GabrielClient:
     def _complete(self, draft: Draft) -> None:
         if not self._forget(draft):
             return
-        if draft.created_ts and draft.channel_id:
+        if self._moves_marks(draft):
+            assert draft.channel_id and draft.created_ts
             self._marks.complete(
                 draft.channel_id, draft.created_ts, self._thread_of_draft(draft), id(draft) in self._thread_only
             )
@@ -1124,7 +1161,8 @@ class GabrielClient:
     def _route(self, draft: Draft, hydration: HydrationResult) -> None:
         evt = draft.event
         if self._stopping and not evt.type.startswith("auth.") and not evt.type.startswith("connection."):
-            if draft.created_ts and draft.channel_id:
+            if self._moves_marks(draft):
+                assert draft.channel_id and draft.created_ts
                 self._marks.pin(
                     draft.channel_id, draft.created_ts, self._thread_of_draft(draft), id(draft) in self._thread_only
                 )
@@ -1620,18 +1658,23 @@ class GabrielClient:
     ) -> bool:
         """Returns True when the gap was fully recovered."""
         try:
+            extra = None if cause == "fast_reconnect_reconcile" else await self._resolve_extra_threads(cause)
             result = await recover_gap(
                 self.core,
                 self.channels,
                 self._marks,
                 max_pages_per_channel=self._max_pages_per_channel,
                 logger=self._logger,
+                extra_threads=extra,
             )
             drafts: list[Draft] = []
             for frame in result.frames:
                 draft = normalize_frame(frame, self._normalize_context("backfill"))
-                if draft is not None:
-                    drafts.append(draft)
+                if draft is None:
+                    continue
+                if id(frame) in result.untracked:
+                    self._untracked[id(draft)] = draft
+                drafts.append(draft)
             # One shared lookup for the whole batch: every draft's per-event budget starts at the
             # same instant, so a cold cache would otherwise time all of them out together.
             await self._hydrator.preload(drafts, self._backfill_budget)
@@ -1652,7 +1695,7 @@ class GabrielClient:
             gap = result.gap
             for ch in gap.channels_recovered:
                 self._marks.unpin_all(ch)
-            if gap.recovered_count > 0 or not gap.recovered:
+            if gap.recovered_count > 0 or not gap.recovered or gap.truncated:
                 self._emit_synthetic(
                     ConnectionGapEvent(
                         event_id=self._synthetic_id("connection.gap"),
@@ -1672,6 +1715,31 @@ class GabrielClient:
         except Exception as err:
             self._logger.warn({"err": str(err), "cause": cause}, "gap recovery failed")
             return False
+
+    async def _resolve_extra_threads(self, cause: Literal["cold_resync", "overflow"]) -> ExtraThreadSelection | None:
+        """Asks ``recovery.extra_threads`` for threads to read once. Never raises."""
+        fn = self._extra_threads
+        if fn is None or self._max_extra_threads <= 0:
+            return None
+
+        async def call() -> object:
+            res = fn(ExtraThreadsContext(cause=cause))
+            return await res if inspect.isawaitable(res) else res
+
+        try:
+            raw = await with_timeout(
+                call(),
+                self._extra_threads_timeout,
+                lambda: GabrielError(
+                    "NETWORK_TIMEOUT", f"recovery.extra_threads did not answer within {self._extra_threads_timeout}s"
+                ),
+            )
+        except Exception as err:
+            self._logger.warn(
+                {"err": str(err), "cause": cause}, "recovery.extra_threads failed; recovering without extra threads"
+            )
+            return None
+        return select_extra_threads(raw, self._marks, self._max_extra_threads, self._logger)
 
     def _emit_ready(self, fast_reconnect: bool, degraded: bool) -> None:
         self._emit_synthetic(

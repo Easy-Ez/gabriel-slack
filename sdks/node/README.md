@@ -343,6 +343,27 @@ the same block: treat it as a display hint, never as proof of who wrote a messag
   (threads you posted in or subscribed to) are fetched and delivered as `delivery: "backfill"` before
   newer realtime messages, followed by a `connection.gap` report. `recovered: false` lists exactly
   which ranges could not be fetched.
+* **Extra threads on a cold start**: replies in old threads you never took part in are invisible to
+  recovery (not in channel history, not watched), and Slack cannot list which old threads got new
+  replies. If your application knows (e.g. from its own records), return them from
+  `recovery.extraThreads`. It is called once per blocking recovery (`cold_resync` / `overflow`,
+  never on a fast reconnect); each thread is read once (`conversations.replies`, at most 3 at a time)
+  and its replies after `after` join the backfill, in timestamp order, before `connection.ready`.
+  The threads are not watched, no watermark is stored for them and nothing is written to Slack.
+  Watched threads are skipped, invalid entries dropped, more than `recovery.maxExtraThreads`
+  (default 200) cut off with `connection.gap.truncated`; a callback that throws or takes longer than
+  `recovery.extraThreadsTimeoutMs` (5 s) is logged and ignored. Results are part of `connection.gap`
+  (`threadsRecovered` / `unrecovered`, `recoveredCount`).
+
+  ```ts
+  const client = GabrielClient.fromCookie({
+    cookieD,
+    stateStore,
+    recovery: {
+      extraThreads: async ({ cause }) => (await myDb.openThreads()).map((t) => ({ channel: t.channel, threadTs: t.ts, after: t.lastSeenTs })),
+    },
+  });
+  ```
 * **Watching a thread without touching Slack**: `threads.subscribe()` calls
   `subscriptions.thread.add`, which puts the thread in the user's Threads view and turns on
   notifications. `threads.watch()` only adds the thread to the local recovery list (persisted in the
@@ -419,7 +440,8 @@ new GabrielClient({
           streamMinIntervalMs: 500, interruptedNotice: "\n\n_(interrupted)_" },
   attribution: { icon: ":robot_face:", name: "Paimon", role: "Assistant", review: "unconfirmed" },  // off by default
   recovery: { maxPagesPerChannel: 10, watchedThreadsLimit: 100, maxExplicitThreadWatches: 500,
-              threadReplyGraceMs: 2_000, resyncBufferLimit: 10_000 },
+              threadReplyGraceMs: 2_000, resyncBufferLimit: 10_000,
+              extraThreads: undefined, maxExtraThreads: 200, extraThreadsTimeoutMs: 5_000 },
   stateStore: new FileStateStore({ dir: "/var/lib/my-agent/gabriel" }),
   logger: consoleLogger("info"),        // any pino-style { debug, info, warn, error }(obj, msg)
   metrics: { increment(name, labels) {}, observe(name, value, labels) {} },

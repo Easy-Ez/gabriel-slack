@@ -427,6 +427,7 @@ the share message's `client_msg_id` (§8).
   messages with `delivery: "backfill"` in timestamp order before the buffered realtime frames, de-duplicate
   by `eventId`, and emit `connection.gap`.
 * Fast reconnect: become ready immediately, then reconcile once after **2 s** the same way.
+* The application may name extra threads to read once during a blocking recovery (§10.3).
 * `connection.gap.recovered === false` lists every unrecovered range with a reason.
 
 ### 10.1 Watched threads
@@ -498,6 +499,37 @@ anything read, opens or closes a conversation, or writes in any other way.
 
 History, thread, activity and search messages carry `mentions` and `mentionReasons` computed by
 the rules of §6.4, and `linkPreviews` by the rules of §6.5 (their `markdown` excludes previews). History messages also carry the raw `subtype` and a deletion flag.
+
+### 10.3 Extra threads
+
+Replies in threads the client never took part in are not in channel history and not on either list
+of §10.1, so a recovery cannot see them. Slack has no read-only call that lists which old threads got
+new replies, so the application decides which threads to read; the SDK only reads them.
+
+`recovery.extraThreads(ctx: { cause })` (optional; Python `RecoveryOptions.extra_threads`) returns a
+list (or a promise of one) of `{ channel, threadTs, after }`:
+
+* Called **once** per blocking recovery (`cause` = `cold_resync` or `overflow`), before the
+  recovery requests are sent; **never** for `fast_reconnect_reconcile` (events are replayed). Without
+  the callback recovery is unchanged.
+* A callback that throws, rejects or takes longer than `extraThreadsTimeoutMs` (default **5 s**)
+  is logged at `warn` and treated as an empty list; the rest of the recovery is unaffected.
+* Entries whose `channel` is not a channel ID or whose `threadTs` / `after` is not a timestamp are
+  dropped (`warn`). Threads already watched (§10.1) are skipped, since they are recovered from their
+  own watermark. Duplicates are merged, keeping the older `after`. More than `maxExtraThreads`
+  (default **200**) threads are cut off and `connection.gap.truncated` is set.
+* Each thread is read with `conversations.replies(oldest = after, inclusive = false)`, the same
+  bounded pages as watched threads, at most **3** threads at a time, through the same Web API path
+  (rate limits included). Nothing else is called: no subscription, no mark, no write.
+* Replies with `ts > after` join the recovered batch: one shared name lookup, `delivery:
+  "backfill"`, timestamp order with channel history and watched threads, the same `eventId`
+  de-duplication, all before `connection.ready`. A reply the tracked ranges already returned
+  (e.g. a broadcast in channel history) is delivered once.
+* One-shot: the threads are not added to either list, move **no** watermark (channel or thread) and
+  nothing about them is persisted.
+* `connection.gap` includes them: a thread with replies is listed in `threadsRecovered`, a failed
+  read in `unrecovered` (`channel`, `threadTs`, `fromTs = after`, `reason`), and their replies count
+  towards `recoveredCount`. A gap that is only truncated is still reported.
 
 ## 11. Sandbox
 

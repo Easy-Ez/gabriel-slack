@@ -6,6 +6,25 @@ All notable changes to the Python SDK are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `RecoveryOptions.extra_threads`: a sync or async callable `(ExtraThreadsContext) -> list` of
+  threads to read once during a blocking recovery (`cold_resync` / `overflow`), for replies in old
+  threads the client never took part in, which recovery cannot see otherwise. Items are
+  `ExtraThread(channel, thread_ts, after)` or mappings with those keys; not called on fast
+  reconnects; without it recovery is unchanged.
+  - Each thread is read with `conversations.replies(oldest=after)` (bounded pages, at most 3 threads
+    at a time) and its replies join the backfill: one name lookup, `delivery="backfill"`, timestamp
+    order with channel history, the same de-duplication, before `connection.ready`.
+  - One-shot and read-only: the threads are not watched, move no watermark and nothing about them is
+    persisted; no subscription, no mark.
+  - Threads already watched are skipped, invalid entries dropped, more than `max_extra_threads`
+    (default 200) cut off with `connection.gap.truncated = True`. A callable that raises or takes
+    longer than `extra_threads_timeout` (default 5.0 s) is logged at `warn` and treated as an empty
+    list.
+  - `connection.gap` lists them in `threads_recovered` / `unrecovered` (`from_ts` = `after`) and
+    counts their replies in `recovered_count`; a gap that is only truncated is now reported too.
+  - `ExtraThread`, `ExtraThreadsContext` are exported from `gabriel`.
+
 ## [0.10.1] - 2026-12-02
 
 ### Changed
