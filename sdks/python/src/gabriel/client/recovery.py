@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -14,7 +14,7 @@ from ..errors import GabrielError
 from ..events.types import GapRange, GapThread
 from ..state.store import StateStore
 from ..util.logger import Logger
-from ..util.validate import compare_ts, is_ts, max_ts
+from ..util.validate import compare_ts, is_channel_id, is_ts, max_ts
 
 if TYPE_CHECKING:
     from ..core.core import GabrielCore
@@ -318,6 +318,92 @@ class GapSummary:
 class RecoveryResult:
     frames: list[RawWsFrame]
     gap: GapSummary
+    #: ``id()`` of frames read from extra threads: delivered once, never moving a watermark.
+    untracked: set[int] = field(default_factory=set)
+
+
+@dataclass(frozen=True, slots=True)
+class ExtraThread:
+    """A thread to read once during a blocking recovery: replies with ``ts > after``."""
+
+    channel: str
+    thread_ts: str
+    after: str
+
+
+@dataclass(frozen=True, slots=True)
+class ExtraThreadsContext:
+    """Passed to ``RecoveryOptions.extra_threads``."""
+
+    cause: Literal["cold_resync", "overflow"]
+
+
+#: Returns the extra threads of one recovery (``ExtraThread`` or mappings with the same keys).
+ExtraThreadsProvider = Callable[
+    [ExtraThreadsContext],
+    Sequence[ExtraThread | Mapping[str, Any]] | Awaitable[Sequence[ExtraThread | Mapping[str, Any]]],
+]
+
+
+@dataclass(slots=True)
+class ExtraThreadSelection:
+    threads: list[ExtraThread]
+    truncated: bool = False
+
+
+def _as_extra_thread(item: object) -> ExtraThread | None:
+    channel: object
+    thread_ts: object
+    after: object
+    if isinstance(item, ExtraThread):
+        channel, thread_ts, after = item.channel, item.thread_ts, item.after
+    elif isinstance(item, Mapping):
+        channel, thread_ts, after = item.get("channel"), item.get("thread_ts"), item.get("after")
+    else:
+        return None
+    if not is_channel_id(channel) or not is_ts(thread_ts) or not is_ts(after):
+        return None
+    return ExtraThread(channel, thread_ts, after)
+
+
+def select_extra_threads(raw: object, marks: WatermarkTracker, limit: int, logger: Logger) -> ExtraThreadSelection:
+    """Validates what ``RecoveryOptions.extra_threads`` returned (spec/behavior.md §10.3).
+
+    Drops malformed entries and threads already watched, merges duplicates (the older ``after``
+    wins) and keeps at most ``limit``.
+    """
+    if raw is None:
+        return ExtraThreadSelection([])
+    if isinstance(raw, str | bytes | Mapping) or not isinstance(raw, Iterable):
+        logger.warn({}, "recovery.extra_threads did not return a list; ignored")
+        return ExtraThreadSelection([])
+    by_key: dict[str, ExtraThread] = {}
+    invalid = 0
+    for item in raw:
+        t = _as_extra_thread(item)
+        if t is None:
+            invalid += 1
+            continue
+        if marks.is_thread_watched(t.channel, t.thread_ts):
+            continue  # recovered from its own watermark
+        key = f"{t.channel}:{t.thread_ts}"
+        prev = by_key.get(key)
+        if prev is None or compare_ts(t.after, prev.after) < 0:
+            by_key[key] = t
+    if invalid:
+        logger.warn({"invalid": invalid}, "recovery.extra_threads returned invalid entries; dropped")
+    threads = list(by_key.values())
+    limit = max(0, int(limit))
+    if len(threads) <= limit:
+        return ExtraThreadSelection(threads)
+    logger.warn(
+        {"requested": len(threads), "limit": limit}, "recovery.extra_threads exceeds max_extra_threads; truncated"
+    )
+    return ExtraThreadSelection(threads[:limit], truncated=True)
+
+
+#: Extra threads fetched at once during a recovery.
+_EXTRA_THREAD_CONCURRENCY = 3
 
 
 def _reason_of(err: BaseException) -> Literal["rate_limited", "api_error"]:
@@ -376,6 +462,7 @@ async def recover_gap(
     *,
     max_pages_per_channel: int,
     logger: Logger,
+    extra_threads: ExtraThreadSelection | None = None,
 ) -> RecoveryResult:
     """Gap recovery.
 
@@ -384,21 +471,25 @@ async def recover_gap(
     never appear in channel history).
     """
     frames: list[RawWsFrame] = []
+    untracked: set[int] = set()
     gap = GapSummary()
     wms = marks.channel_watermarks()
-    if not wms and not marks.thread_watermarks():
-        return RecoveryResult(frames, gap)
+    tracked = bool(wms) or bool(marks.thread_watermarks())
+    extra = extra_threads or ExtraThreadSelection([])
+    if not tracked and not extra.threads:
+        return RecoveryResult(frames, gap, untracked)
 
     latest_by_channel: dict[str, str] = {}
-    try:
-        counts = await core.call_web_api("client.counts", {}, RequestOpts(reason="gabriel-gap-recovery"))
-        for group in ("channels", "mpims", "ims"):
-            for c in counts.get(group) or []:
-                if isinstance(c, dict) and c.get("id") and is_ts(c.get("latest")):
-                    latest_by_channel[c["id"]] = c["latest"]
-    except Exception as err:
-        logger.warn({"err": str(err)}, "client.counts failed; probing every tracked channel")
-        latest_by_channel = {}
+    if tracked:
+        try:
+            counts = await core.call_web_api("client.counts", {}, RequestOpts(reason="gabriel-gap-recovery"))
+            for group in ("channels", "mpims", "ims"):
+                for c in counts.get(group) or []:
+                    if isinstance(c, dict) and c.get("id") and is_ts(c.get("latest")):
+                        latest_by_channel[c["id"]] = c["latest"]
+        except Exception as err:
+            logger.warn({"err": str(err)}, "client.counts failed; probing every tracked channel")
+            latest_by_channel = {}
 
     min_from: str | None = None
     max_to: str | None = None
@@ -444,6 +535,37 @@ async def recover_gap(
                 gap.truncated = True
             gap.unrecovered.append(GapRange(channel=t.channel, thread_ts=t.thread_ts, from_ts=t.wm, reason=res.failure))
 
+    # Extra threads (read once, not watched): never moving a watermark, so they are fetched after
+    # the tracked ranges and skip replies those ranges already returned (e.g. broadcasts).
+    if extra.truncated:
+        gap.truncated = True
+    have = {f"{f.get('channel')}:{f.get('ts')}" for f in frames}
+    sem = asyncio.Semaphore(_EXTRA_THREAD_CONCURRENCY)
+
+    async def fetch_extra(et: ExtraThread) -> ThreadFetchResult:
+        async with sem:
+            return await fetch_thread_replies(
+                core, ThreadWatermark(et.channel, et.thread_ts, et.after), max_pages_per_channel
+            )
+
+    results = await asyncio.gather(*(fetch_extra(et) for et in extra.threads))
+    for et, res in zip(extra.threads, results, strict=True):
+        for f in res.frames:
+            key = f"{et.channel}:{f.get('ts')}"
+            if key in have:
+                continue
+            have.add(key)
+            untracked.add(id(f))
+            frames.append(f)
+        if res.frames and res.failure in (None, "page_limit"):
+            gap.threads_recovered.append(GapThread(channel=et.channel, thread_ts=et.thread_ts))
+        if res.failure:
+            if res.failure == "page_limit":
+                gap.truncated = True
+            gap.unrecovered.append(
+                GapRange(channel=et.channel, thread_ts=et.thread_ts, from_ts=et.after, reason=res.failure)
+            )
+
     frames.sort(key=functools.cmp_to_key(lambda a, b: compare_ts(str(a.get("ts")), str(b.get("ts")))))
     gap.recovered_count = len(frames)
     gap.recovered = len(gap.unrecovered) == 0
@@ -451,4 +573,4 @@ async def recover_gap(
         gap.from_ts = min_from
     if max_to:
         gap.to_ts = max_to
-    return RecoveryResult(frames, gap)
+    return RecoveryResult(frames, gap, untracked)

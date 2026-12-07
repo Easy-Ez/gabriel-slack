@@ -14,6 +14,8 @@ export type {
   HydrationOptions,
   LoopGuardOptions,
   Middleware,
+  ExtraThread,
+  ExtraThreadsContext,
   RecoveryOptions,
 } from "./client/client.js";
 export type { EventContext, MessageMatcher, ReplyOptions, WaitForReplyOptions } from "./client/context.js";

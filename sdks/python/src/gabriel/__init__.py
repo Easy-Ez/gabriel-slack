@@ -38,6 +38,7 @@ from .client.context import EventContext, MessageMatcher, ReplyOptions
 from .client.files import MAX_FILES_PER_MESSAGE, UploadFile, UploadManyResult
 from .client.llm_context import to_llm_context
 from .client.presence import PRESENCE_FRAME_MAX_BYTES, PROFILE_POOL_CAP, PresenceStatus, SubscriptionHandle
+from .client.recovery import ExtraThread, ExtraThreadsContext
 from .client.scope import ReadPolicy, ScopedClient, ScopedWriteAction, ScopePolicy, WritePolicy
 from .client.stream import StreamController, StreamResult
 from .core.auth import AuthOptions, AuthTeam, CookieExchangeResult, WorkspaceSession
@@ -149,6 +150,8 @@ __all__ = [
     "RawWsFrame",
     "ReadPolicy",
     "RecoveryOptions",
+    "ExtraThread",
+    "ExtraThreadsContext",
     "RenderedAttribution",
     "ReplyOptions",
     "RequestOpts",

@@ -305,6 +305,24 @@ it is self-declared by the sender, so treat it as a display hint, never as proof
 * **Recovery**: after a cold reconnect, or a restart with a persistent store, missed channel
   messages and watched-thread replies are delivered as `delivery="backfill"` before newer realtime
   messages, followed by a `connection.gap` report.
+* **Extra threads on a cold start**: replies in old threads you never took part in are invisible to
+  recovery, and Slack cannot list which old threads got new replies. Return the ones your
+  application knows about from `RecoveryOptions.extra_threads` (sync or async, called once per
+  `cold_resync` / `overflow` recovery, never on a fast reconnect). Each thread is read once
+  (`conversations.replies`, at most 3 at a time); replies after `after` join the backfill in
+  timestamp order before `connection.ready`. Not watched, no watermark stored, nothing written to
+  Slack. Watched threads are skipped, invalid entries dropped, more than `max_extra_threads`
+  (default 200) cut off with `connection.gap.truncated`; a callback that raises or takes longer than
+  `extra_threads_timeout` (5 s) is logged and ignored.
+
+  ```python
+  from gabriel import ExtraThread, RecoveryOptions
+
+  async def extra_threads(ctx):  # ctx.cause: "cold_resync" | "overflow"
+      return [ExtraThread(channel=t.channel, thread_ts=t.ts, after=t.last_seen_ts) for t in await my_db.open_threads()]
+
+  client = GabrielClient(auth=..., state_store=store, recovery=RecoveryOptions(extra_threads=extra_threads))
+  ```
 * **Watching a thread without touching Slack**: `threads.subscribe()` calls
   `subscriptions.thread.add`, which puts the thread in the user's Threads view and turns on
   notifications. `threads.watch()` only adds the thread to the local recovery list (persisted in the
@@ -376,7 +394,8 @@ GabrielClient(
                               stream_min_interval=0.5, interrupted_notice="\n\n_(interrupted)_"),
     attribution={"name": "Paimon", "role": "Assistant"},   # default: None (no attribution line)
     recovery=RecoveryOptions(max_pages_per_channel=10, watched_threads_limit=100, max_explicit_thread_watches=500,
-                             thread_reply_grace=2.0, resync_buffer_limit=10_000),
+                             thread_reply_grace=2.0, resync_buffer_limit=10_000,
+                             extra_threads=None, max_extra_threads=200, extra_threads_timeout=5.0),
     state_store=FileStateStore("/var/lib/my-agent/gabriel"),
     logger=console_logger("info"),       # default: stdlib logging, logger name "gabriel"
     metrics=my_metrics,                  # increment(name, labels) / observe(name, value, labels)

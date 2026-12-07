@@ -24,6 +24,10 @@ def _fail(field: str, value: object, expected: str) -> GabrielError:
     return GabrielError("INVALID_ARGUMENT", f"{field}: expected {expected}, got {shown}")
 
 
+def is_channel_id(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and _CHANNEL_ID.match(value) is not None
+
+
 def assert_channel_id(value: Any, field: str = "channel") -> str:
     if not isinstance(value, str) or not _CHANNEL_ID.match(value):
         raise _fail(field, value, "a channel ID (C…/G…/D…)")

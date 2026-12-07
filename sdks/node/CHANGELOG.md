@@ -6,6 +6,24 @@ All notable changes to `gabriel-slack` are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `recovery.extraThreads({ cause })`: threads to read once during a blocking recovery
+  (`cold_resync` / `overflow`), for replies in old threads the client never took part in, which
+  recovery cannot see otherwise. Returns `{ channel, threadTs, after }[]` (or a promise of it);
+  not called on fast reconnects; without it recovery is unchanged.
+  - Each thread is read with `conversations.replies(oldest = after)` (bounded pages, at most 3
+    threads at a time) and its replies join the backfill: one name lookup, `delivery: "backfill"`,
+    timestamp order with channel history, the same de-duplication, before `connection.ready`.
+  - One-shot and read-only: the threads are not watched, move no watermark and nothing about them is
+    persisted; no subscription, no mark.
+  - Threads already watched are skipped, invalid entries dropped, more than
+    `recovery.maxExtraThreads` (default 200) cut off with `connection.gap.truncated = true`. A callback
+    that throws or takes longer than `recovery.extraThreadsTimeoutMs` (default 5000) is logged at
+    `warn` and treated as an empty list.
+  - `connection.gap` lists them in `threadsRecovered` / `unrecovered` (`fromTs` = `after`) and counts
+    their replies in `recoveredCount`; a gap that is only truncated is now reported too.
+  - Types `ExtraThread`, `ExtraThreadsContext` are exported.
+
 ## [0.10.1] - 2026-12-02
 
 ### Changed

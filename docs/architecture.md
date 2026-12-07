@@ -194,6 +194,8 @@ so reconnects do not flood handlers with "user is online" events.
   `delivery: "backfill"` in order, then releases the buffered live frames. The names of the whole
   batch are looked up together first (up to 5 s), so backfilled events do not depend on the
   per-event budget.
+* The application can name extra threads to read once in that batch (old threads the client never
+  took part in, which no watermark covers); they are read only, never watched and move no watermark.
 * Every recovery ends with a `connection.gap` report; `recovered: false` lists exactly which ranges
   could not be fetched, so "no message lost" is a checked claim, not an assumption.
 
