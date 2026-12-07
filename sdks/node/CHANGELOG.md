@@ -6,6 +6,8 @@ All notable changes to `gabriel-slack` are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-07
+
 ### Added
 - `recovery.extraThreads({ cause })`: threads to read once during a blocking recovery
   (`cold_resync` / `overflow`), for replies in old threads the client never took part in, which

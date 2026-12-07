@@ -6,6 +6,8 @@ All notable changes to the Python SDK are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-07
+
 ### Added
 - `RecoveryOptions.extra_threads`: a sync or async callable `(ExtraThreadsContext) -> list` of
   threads to read once during a blocking recovery (`cold_resync` / `overflow`), for replies in old
