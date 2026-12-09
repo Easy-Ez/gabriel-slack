@@ -35,6 +35,8 @@ if TYPE_CHECKING:
         ThreadContext,
         ThreadMessage,
         ThreadsApi,
+        UserInfo,
+        UserProfile,
         UsersApi,
     )
     from .chat import ChatApi, SendResult, UpdateResult
@@ -447,6 +449,19 @@ class _ScopedUsers:
     async def resolve(self, ids: list[str]) -> list[UserRef | None]: ...
     async def resolve(self, ids: str | list[str]) -> UserRef | list[UserRef | None] | None:
         return await self._users.resolve(ids)
+
+    @overload
+    async def get_info(self, ids: str) -> UserInfo | None: ...
+    @overload
+    async def get_info(self, ids: list[str]) -> list[UserInfo | None]: ...
+    async def get_info(self, ids: str | list[str]) -> UserInfo | list[UserInfo | None] | None:
+        return await self._users.get_info(ids)
+
+    async def get_profile(self, id: str) -> UserProfile:
+        return await self._users.get_profile(id)
+
+    async def get_manager(self, id: str) -> UserInfo | None:
+        return await self._users.get_manager(id)
 
     @overload
     async def get_dnd(self, ids: str) -> DndInfo: ...

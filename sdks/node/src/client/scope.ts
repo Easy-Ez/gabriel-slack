@@ -1,7 +1,7 @@
 import { GabrielError } from "../errors.js";
 import type { ChannelRef, DndInfo, UserRef } from "../events/types.js";
 import type { Logger } from "../util/logger.js";
-import type { ActivityApi, ActivityItem, ActivityType, ChannelsApi, DirectConversation, FileInfo, FilesApi, HistoryMessage, ReactionsApi, SearchApi, SearchMessageHit, SearchOptions, SearchPage, ThreadContext, ThreadMessage, ThreadsApi, UploadManyOptions, UploadManyResult, UploadOptions, UsersApi } from "./apis.js";
+import type { ActivityApi, ActivityItem, ActivityType, ChannelsApi, DirectConversation, FileInfo, FilesApi, HistoryMessage, ReactionsApi, SearchApi, SearchMessageHit, SearchOptions, SearchPage, ThreadContext, ThreadMessage, ThreadsApi, UploadManyOptions, UploadManyResult, UploadOptions, UserInfo, UserProfile, UsersApi } from "./apis.js";
 import type { ChatApi, CreateStreamOptions, SendOptions, SendResult, UpdateOptions } from "./chat.js";
 import { currentTrigger } from "./context.js";
 import type { SelfRegistry } from "./origin.js";
@@ -86,6 +86,10 @@ export class ScopedClient {
   readonly users: {
     resolve(id: string): Promise<UserRef | null>;
     resolve(ids: string[]): Promise<Array<UserRef | null>>;
+    getInfo(id: string): Promise<UserInfo | null>;
+    getInfo(ids: string[]): Promise<Array<UserInfo | null>>;
+    getProfile(id: string): Promise<UserProfile>;
+    getManager(id: string): Promise<UserInfo | null>;
     getDnd(id: string): Promise<DndInfo>;
     getDnd(ids: string[]): Promise<Record<string, DndInfo>>;
   };

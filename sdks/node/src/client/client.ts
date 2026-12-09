@@ -336,7 +336,7 @@ export class GabrielClient {
     });
     this.search = new SearchApi(this.core, this.hydrator);
     this.reactions = new ReactionsApi(this.core);
-    this.users = new UsersApi(this.hydrator);
+    this.users = new UsersApi(this.hydrator, this.core, this.search);
     this.channels = new ChannelsApi(this.core, this.hydrator);
     this.activity = new ActivityApi(this.core, this.hydrator);
     this.presence = new PresenceApi(this.core, this.hydrator, (evt, lane) => this.emitSynthetic(evt, lane), this.logger);

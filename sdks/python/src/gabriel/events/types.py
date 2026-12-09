@@ -153,6 +153,16 @@ class UserStatus(_Serializable):
 
 
 @dataclass(kw_only=True, slots=True)
+class UserTimezone(_Serializable):
+    #: IANA zone, e.g. ``Asia/Shanghai``.
+    id: str
+    #: Slack's label for the zone.
+    label: str | None = None
+    #: UTC offset in seconds.
+    offset_seconds: int | float = 0
+
+
+@dataclass(kw_only=True, slots=True)
 class DndInfo(_Serializable):
     enabled: bool
     next_start_ts: int | float
@@ -705,5 +715,6 @@ __all__ = [
     "UserStatus",
     "UserStatusChangedEvent",
     "UserSubteamUpdatedEvent",
+    "UserTimezone",
     "event_type_of",
 ]

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import re
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -29,9 +31,13 @@ from ..events.types import (
     MentionReason,
     MessageAttribution,
     UserRef,
+    UserStatus,
+    UserTimezone,
+    _Serializable,
 )
 from ..markdown.attribution import attribution_user_ids, parse_attribution, split_attribution
 from ..markdown.chunker import _JS_WS
+from ..util.lru import LruCache
 from ..util.validate import (
     assert_channel_id,
     assert_non_empty_string,
@@ -41,7 +47,7 @@ from ..util.validate import (
     is_ts,
     normalize_emoji,
 )
-from .hydrator import ChannelRecord, Hydrator, channel_ref, to_channel_record, to_user_record, user_ref
+from .hydrator import ChannelRecord, Hydrator, UserRecord, channel_ref, to_channel_record, to_user_record, user_ref
 
 if TYPE_CHECKING:
     from ..core.core import GabrielCore
@@ -673,9 +679,123 @@ class ReactionsApi:
 # users & channels
 
 
+@dataclass(kw_only=True, slots=True)
+class UserInfo(UserRef):
+    """Everything the cached ``users/info`` record says about a user (spec §7.2)."""
+
+    status: UserStatus
+    real_name: str | None = None
+    first_name: str | None = None
+    last_name: str | None = None
+    email: str | None = None
+    title: str | None = None
+    phone: str | None = None
+    timezone: UserTimezone | None = None
+    avatar_url: str | None = None
+    #: The user's workspace.
+    team_id: str | None = None
+    is_app_user: bool = False
+    is_admin: bool = False
+    #: Owner or primary owner of the workspace.
+    is_owner: bool = False
+    #: Multi- or single-channel guest.
+    is_guest: bool = False
+    #: The account was deactivated (Slack shows "You are viewing the archives of a deactivated account").
+    is_deactivated: bool = False
+
+
+@dataclass(kw_only=True, slots=True)
+class ProfileField(_Serializable):
+    """A custom profile field with a value, labelled by the workspace field definitions."""
+
+    #: Field ID (``Xf…``).
+    id: str
+    #: Label shown in Slack; the ID when the definition is unknown.
+    label: str
+    #: Slack field type: ``text``, ``user``, ``date``, ``link``, ``options_list``, …
+    type: str
+    value: str
+    alt: str | None = None
+    #: Hidden from the profile in the Slack UI (typically synced from an identity provider).
+    is_hidden: bool | None = None
+
+
+@dataclass(kw_only=True, slots=True)
+class UserProfile(_Serializable):
+    """Custom profile fields of a user, loaded on demand (spec §7.2)."""
+
+    user_id: str
+    fields: list[ProfileField]
+    #: Value of the field labelled "Team".
+    team: str | None = None
+    #: Value of the field labelled "Department".
+    department: str | None = None
+    #: The manager field as stored (a user ID, an email or a name); ``users.get_manager()`` resolves it.
+    manager_field: ProfileField | None = None
+
+
+@dataclass(kw_only=True, slots=True)
+class _FieldDef:
+    id: str
+    label: str
+    type: str
+    is_hidden: bool
+    field_name: str | None = None
+
+
+_FIELD_DEFS_TTL = 60 * 60.0
+_PROFILE_TTL = 5 * 60.0
+_USER_ID_VALUE = re.compile(r"^[UW][A-Z0-9]{2,30}$")
+#: In free text, only a mention or an ID-shaped token (8+ characters with a digit) counts as a user ID.
+_USER_MENTION_VALUE = re.compile(r"^<@([UW][A-Z0-9]{2,30})(?:\|[^>]*)?>$")
+_TEXT_USER_ID_VALUE = re.compile(r"^[UW](?=[A-Z0-9]*\d)[A-Z0-9]{7,30}$")
+_EMAIL_VALUE = re.compile(r"^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$")
+
+
+def _label_key(label: str) -> str:
+    return label.strip().rstrip("*").strip().lower()
+
+
+def _pick_field(fields: list[ProfileField], pred: Callable[[ProfileField], bool]) -> ProfileField | None:
+    """First field matching ``pred``; visible fields win over hidden ones."""
+    return next((f for f in fields if pred(f) and not f.is_hidden), None) or next((f for f in fields if pred(f)), None)
+
+
+def _user_info(rec: UserRecord) -> UserInfo:
+    ref = user_ref(rec, rec.id)
+    return UserInfo(
+        id=rec.id,
+        name=ref.name,
+        display_name=ref.display_name,
+        handle=ref.handle,
+        is_bot=rec.is_bot is True,
+        is_external=rec.is_external is True,
+        status=rec.status,
+        real_name=rec.real_name,
+        first_name=rec.first_name,
+        last_name=rec.last_name,
+        email=rec.email,
+        title=rec.title,
+        phone=rec.phone,
+        timezone=dataclasses.replace(rec.timezone) if rec.timezone else None,
+        avatar_url=rec.avatar_url,
+        team_id=rec.team_id,
+        is_app_user=rec.is_app_user is True,
+        is_admin=rec.is_admin is True,
+        is_owner=rec.is_owner is True,
+        is_guest=rec.is_guest is True,
+        is_deactivated=rec.deleted is True,
+    )
+
+
 class UsersApi:
-    def __init__(self, h: Hydrator) -> None:
+    def __init__(self, h: Hydrator, core: GabrielCore, search: SearchApi) -> None:
         self._h = h
+        self._core = core
+        self._search = search
+        self._field_defs: tuple[float, asyncio.Task[list[_FieldDef] | None]] | None = None
+        self._profiles: LruCache[str, UserProfile] = LruCache(2_000, _PROFILE_TTL)
+        self._profile_inflight: dict[str, asyncio.Task[UserProfile]] = {}
 
     @overload
     async def resolve(self, ids: str) -> UserRef | None: ...
@@ -691,6 +811,47 @@ class UsersApi:
         return user_ref(rec, id) if rec is not None else None
 
     @overload
+    async def get_info(self, ids: str) -> UserInfo | None: ...
+    @overload
+    async def get_info(self, ids: list[str]) -> list[UserInfo | None]: ...
+    async def get_info(self, ids: str | list[str]) -> UserInfo | list[UserInfo | None] | None:
+        """Details from the cached ``users/info`` record, including ``is_deactivated``, ``email`` and ``title``."""
+        if isinstance(ids, list):
+            recs = await self._h.users.load_many([assert_user_id(id) for id in ids])
+            return [_user_info(r) if r is not None else None for r in recs]
+        rec = await self._h.users.load(assert_user_id(ids))
+        return _user_info(rec) if rec is not None else None
+
+    async def get_profile(self, id: str) -> UserProfile:
+        """Custom profile fields (Team, Department, Manager, …): one ``users.profile.get`` call, cached five minutes."""
+        user_id = assert_user_id(id)
+        cached = self._profiles.get(user_id)
+        if cached is not None:
+            return cached
+        task = self._profile_inflight.get(user_id)
+        if task is None:
+            task = asyncio.ensure_future(self._load_profile(user_id))
+            self._profile_inflight[user_id] = task
+            task.add_done_callback(lambda _t: self._profile_inflight.pop(user_id, None))
+        profile = await asyncio.shield(task)
+        self._profiles.set(user_id, profile)
+        return profile
+
+    async def get_manager(self, id: str) -> UserInfo | None:
+        """The manager named in the user's profile, loaded only when asked for.
+
+        ``None`` when the profile has no manager field or its value (a user ID or an email) does not
+        resolve to exactly one user.
+        """
+        field_ = (await self.get_profile(id)).manager_field
+        if field_ is None:
+            return None
+        manager_id = await self._resolve_user_value(field_.value, field_.type == "user")
+        if manager_id is None:
+            return None
+        return await self.get_info(manager_id)
+
+    @overload
     async def get_dnd(self, ids: str) -> DndInfo: ...
     @overload
     async def get_dnd(self, ids: list[str]) -> dict[str, DndInfo]: ...
@@ -700,6 +861,106 @@ class UsersApi:
         id = assert_user_id(ids)
         found = await self._h.fetch_dnd([id])
         return found.get(id) or DndInfo(enabled=False, next_start_ts=0, next_end_ts=0)
+
+    async def _load_profile(self, user_id: str) -> UserProfile:
+        res, defs = await asyncio.gather(
+            self._core.call_web_api("users.profile.get", {"user": user_id}, RequestOpts(reason="users/getProfile")),
+            self._load_field_defs(),
+        )
+        raw = _o(_o(res.get("profile")).get("fields"))
+        by_id = {d.id: d for d in defs or []}
+        order = {d.id: i for i, d in enumerate(defs or [])}
+        fields: list[ProfileField] = []
+        for fid, v in raw.items():
+            value = _s(_o(v).get("value"))
+            if not value:
+                continue
+            d = by_id.get(fid)
+            fields.append(
+                ProfileField(
+                    id=fid,
+                    label=d.label if d else fid,
+                    type=d.type if d else "text",
+                    value=value,
+                    alt=_s(_o(v).get("alt")),
+                    is_hidden=d.is_hidden if d else None,
+                )
+            )
+        fields.sort(key=lambda f: order.get(f.id, len(order)))
+
+        def labelled(*labels: str) -> Callable[[ProfileField], bool]:
+            return lambda f: _label_key(f.label) in labels
+
+        def is_user_manager(f: ProfileField) -> bool:
+            d = by_id.get(f.id)
+            return f.type == "user" and (
+                _label_key(f.label) == "manager" or (d is not None and d.field_name == "managerId")
+            )
+
+        team = _pick_field(fields, labelled("team"))
+        department = _pick_field(fields, labelled("department"))
+        manager = _pick_field(fields, is_user_manager) or _pick_field(fields, labelled("manager", "reports to"))
+        return UserProfile(
+            user_id=user_id,
+            fields=fields,
+            team=team.value if team else None,
+            department=department.value if department else None,
+            manager_field=manager,
+        )
+
+    def _load_field_defs(self) -> Awaitable[list[_FieldDef] | None]:
+        """Workspace profile field definitions, shared by every lookup for an hour; ``None`` when unavailable."""
+        now = time.monotonic()
+        if self._field_defs is not None and now - self._field_defs[0] < _FIELD_DEFS_TTL:
+            return asyncio.shield(self._field_defs[1])
+
+        async def fetch() -> list[_FieldDef] | None:
+            try:
+                r = await self._core.call_web_api("team.profile.get", {}, RequestOpts(reason="users/getProfile"))
+            except Exception:
+                # Retry on the next lookup rather than keeping the failure for an hour.
+                if self._field_defs is not None and self._field_defs[1] is task:
+                    self._field_defs = None
+                return None
+            raw = _o(r.get("profile")).get("fields")
+            defs: list[_FieldDef] = []
+            for x in raw if isinstance(raw, list) else []:
+                f = _o(x)
+                fid = _s(f.get("id"))
+                if not fid:
+                    continue
+                defs.append(
+                    _FieldDef(
+                        id=fid,
+                        label=_s(f.get("label")) or fid,
+                        type=_s(f.get("type")) or "text",
+                        is_hidden=f.get("is_hidden") is True,
+                        field_name=_s(f.get("field_name")),
+                    )
+                )
+            return defs
+
+        task = asyncio.ensure_future(fetch())
+        self._field_defs = (now, task)
+        return asyncio.shield(task)
+
+    async def _resolve_user_value(self, value: str, is_user_field: bool) -> str | None:
+        """A user ID, or an email that matches exactly one person search hit."""
+        first = value.split(",")[0].strip()
+        mention = _USER_MENTION_VALUE.match(first)
+        if mention:
+            return mention.group(1)
+        if (_USER_ID_VALUE if is_user_field else _TEXT_USER_ID_VALUE).match(first):
+            return first
+        if not _EMAIL_VALUE.match(first):
+            return None
+        hits = await self._search.people(first, count=5)
+        ids = [u.id for u in hits.items if u.id]
+        if not ids:
+            return None
+        recs = await self._h.users.load_many(ids)
+        exact = [r for r in recs if r is not None and r.email is not None and r.email.lower() == first.lower()]
+        return exact[0].id if len(exact) == 1 else None
 
 
 @dataclass(kw_only=True, slots=True)
