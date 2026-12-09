@@ -60,12 +60,16 @@ def fake_slack() -> FakeSlack:
 
 
 def serve_threads(slack: FakeSlack, threads: dict[str, list[str]], fail: frozenset[str] = frozenset()) -> None:
-    """Threads whose replies honour ``oldest`` / ``inclusive=false``; ``fail`` answers an error."""
+    """Threads whose replies honour ``oldest`` / ``inclusive=false``; ``fail`` answers an error.
+
+    The error is not retryable, so a failure is reported at once: a transient one (``internal_error``)
+    would be retried with jittered backoff for up to ~3.5 s, longer than ``until()`` waits.
+    """
 
     def handler(f: dict[str, str], _n: int) -> dict[str, Any]:
         root = f.get("ts", "")
         if root in fail:
-            return {"ok": False, "error": "internal_error"}
+            return {"ok": False, "error": "thread_not_found"}
         oldest = f.get("oldest")
         newer = [ts for ts in threads.get(root, []) if not oldest or float(ts) > float(oldest)]
         return {

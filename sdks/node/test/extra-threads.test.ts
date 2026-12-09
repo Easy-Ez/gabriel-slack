@@ -27,11 +27,15 @@ function newClient(slack: FakeSlack, extra: Parameters<typeof makeClient>[1] = {
   return client;
 }
 
-/** Threads whose replies honour `oldest` / `inclusive=false`; `fail` makes a thread answer an error. */
+/**
+ * Threads whose replies honour `oldest` / `inclusive=false`; `fail` makes a thread answer an error.
+ * The error is not retryable, so a failure is reported at once: a transient one (`internal_error`)
+ * would be retried with jittered backoff for up to ~3.5 s, longer than `until()` waits.
+ */
 function serveThreads(slack: FakeSlack, threads: Record<string, string[]>, fail: Set<string> = new Set()): void {
   slack.on("conversations.replies", (f) => {
     const root = String(f.ts);
-    if (fail.has(root)) return { ok: false, error: "internal_error" };
+    if (fail.has(root)) return { ok: false, error: "thread_not_found" };
     const replies = threads[root] ?? [];
     const newer = replies.filter((ts) => !f.oldest || Number(ts) > Number(f.oldest));
     return {
