@@ -305,6 +305,44 @@ Each preview becomes `{ url, serviceName?, title?, text? }`, in attachment order
 * Status-only and avatar-only changes never produce `user.profile_changed`.
 * Processing is read-only: it never sends a write request.
 
+### 7.2 User details
+
+All three calls are read-only.
+
+* `users.getInfo(id | ids)` returns `UserInfo` from the same cached, batched EdgeAPI `users/info`
+  record as `users.resolve()`; an unknown user is `null`. On top of the `UserRef` fields it carries
+  `realName`, `firstName`, `lastName`, `email`, `title`, `phone`, `timezone { id, label?,
+  offsetSeconds }`, `avatarUrl` (`image_512`, else `image_original`), `teamId` (the user's
+  workspace), `status`, and the booleans `isBot`, `isAppUser`, `isExternal`, `isAdmin`, `isOwner`
+  (owner or primary owner), `isGuest` (`is_restricted` or `is_ultra_restricted`) and
+  `isDeactivated` (`deleted: true`: Slack shows the account as deactivated). Empty strings are
+  omitted. Values are as fresh as the cache (one hour unless a profile change refreshed them).
+* Custom profile fields are not in `users/info` (it returns `profile.fields: null`).
+  `users.getProfile(id)` fetches them on demand with Web API `users.profile.get` and labels them
+  with the workspace field definitions from `team.profile.get` (fetched once and cached for one
+  hour; when that call fails, a field's label is its ID and its type is `text`). It returns
+  `{ userId, fields, team?, department?, managerField? }`:
+  * `fields`: `{ id, label, type, value, alt?, isHidden? }` for every field with a non-empty value,
+    in definition order (fields without a definition last). `type` is Slack's (`text`, `user`,
+    `date`, `link`, `options_list`, …).
+  * `team` / `department`: the value of the first field whose label, compared case-insensitively
+    without surrounding spaces and trailing `*`, is `team` / `department`; visible fields win over
+    hidden ones.
+  * `managerField`: a field of type `user` whose label is `manager` or whose `field_name` is
+    `managerId`, else the first field labelled `manager` or `reports to`, with the same visibility
+    preference.
+  Profiles are cached for five minutes per user.
+* `users.getManager(id)` resolves `managerField` lazily and returns the manager's `UserInfo`, or
+  `null` when there is no manager field or it cannot be resolved to exactly one user:
+  * only the first entry of a comma-separated value is considered;
+  * a mention `<@U…>` is used as is; so is a bare user ID (`U…`/`W…`), but in a field that is not of
+    type `user` only when it is ID-shaped (8 or more characters including a digit), so that a plain
+    upper-case name is not taken for an ID;
+  * an email is looked up with a people search for that email (`users.lookupByEmail` is not
+    available to session tokens); the result is accepted only when exactly one hit's `email`
+    equals it, case-insensitively;
+  * any other text (a plain name) is not resolved.
+
 ## 8. Origin and loop protection
 
 * `origin`: `bot` (frame has `bot_id`), `other_user`, `this_client` (written by this SDK

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from ..core.types import RequestOpts
-from ..events.types import ChannelRef, DndInfo, ReactionEvent, UserRef, UserStatus
+from ..events.types import ChannelRef, DndInfo, ReactionEvent, UserRef, UserStatus, UserTimezone
 from ..markdown.blocks_to_markdown import EntityResolver
 from ..util.aio import chunk
 from ..util.logger import Logger
@@ -42,6 +42,17 @@ class UserRecord(UserRef):
     real_name: str | None = None
     team_id: str | None = None
     deleted: bool | None = None
+    first_name: str | None = None
+    last_name: str | None = None
+    email: str | None = None
+    title: str | None = None
+    phone: str | None = None
+    timezone: UserTimezone | None = None
+    avatar_url: str | None = None
+    is_app_user: bool | None = None
+    is_admin: bool | None = None
+    is_owner: bool | None = None
+    is_guest: bool | None = None
 
 
 @dataclass(kw_only=True, slots=True)
@@ -89,6 +100,26 @@ def to_user_record(raw: Obj, self_team_id: str) -> UserRecord:
     )
     if raw.get("deleted") is True:
         rec.deleted = True
+    rec.first_name = _s(profile.get("first_name"))
+    rec.last_name = _s(profile.get("last_name"))
+    rec.email = _s(profile.get("email"))
+    rec.title = _s(profile.get("title"))
+    rec.phone = _s(profile.get("phone"))
+    rec.avatar_url = _s(profile.get("image_512")) or _s(profile.get("image_original"))
+    tz = _s(raw.get("tz"))
+    if tz:
+        offset = _num(raw.get("tz_offset"))
+        rec.timezone = UserTimezone(
+            id=tz, label=_s(raw.get("tz_label")), offset_seconds=offset if offset is not None else 0
+        )
+    if isinstance(raw.get("is_app_user"), bool):
+        rec.is_app_user = raw["is_app_user"]
+    if isinstance(raw.get("is_admin"), bool):
+        rec.is_admin = raw["is_admin"]
+    if isinstance(raw.get("is_owner"), bool) or isinstance(raw.get("is_primary_owner"), bool):
+        rec.is_owner = raw.get("is_owner") is True or raw.get("is_primary_owner") is True
+    if isinstance(raw.get("is_restricted"), bool) or isinstance(raw.get("is_ultra_restricted"), bool):
+        rec.is_guest = raw.get("is_restricted") is True or raw.get("is_ultra_restricted") is True
     return rec
 
 

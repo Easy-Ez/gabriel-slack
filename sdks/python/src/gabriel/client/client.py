@@ -543,7 +543,7 @@ class GabrielClient:
         )
         self.search = SearchApi(self.core, self._hydrator)
         self.reactions = ReactionsApi(self.core)
-        self.users = UsersApi(self._hydrator)
+        self.users = UsersApi(self._hydrator, self.core, self.search)
         self.channels = ChannelsApi(self.core, self._hydrator)
         self.activity = ActivityApi(self.core, self._hydrator)
         self.presence = PresenceApi(self.core, self._hydrator, self._emit_synthetic, self._logger)

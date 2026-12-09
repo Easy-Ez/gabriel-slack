@@ -13,6 +13,17 @@ export interface UserRecord extends UserRef {
   teamId?: string;
   deleted?: boolean;
   status: UserStatus;
+  firstName?: string;
+  lastName?: string;
+  email?: string;
+  title?: string;
+  phone?: string;
+  timezone?: { id: string; label?: string; offsetSeconds: number };
+  avatarUrl?: string;
+  isAppUser?: boolean;
+  isAdmin?: boolean;
+  isOwner?: boolean;
+  isGuest?: boolean;
 }
 
 export interface ChannelRecord extends ChannelRef {
@@ -57,6 +68,27 @@ export function toUserRecord(raw: Obj, selfTeamId: string): UserRecord {
   if (raw.is_stranger === true || (teamId !== undefined && teamId !== selfTeamId && !raw.enterprise_user)) rec.isExternal = true;
   else rec.isExternal = false;
   if (raw.deleted === true) rec.deleted = true;
+  const firstName = s(profile.first_name);
+  const lastName = s(profile.last_name);
+  const email = s(profile.email);
+  const title = s(profile.title);
+  const phone = s(profile.phone);
+  const avatarUrl = s(profile.image_512) ?? s(profile.image_original);
+  if (firstName) rec.firstName = firstName;
+  if (lastName) rec.lastName = lastName;
+  if (email) rec.email = email;
+  if (title) rec.title = title;
+  if (phone) rec.phone = phone;
+  if (avatarUrl) rec.avatarUrl = avatarUrl;
+  const tz = s(raw.tz);
+  if (tz) {
+    const label = s(raw.tz_label);
+    rec.timezone = { id: tz, ...(label ? { label } : {}), offsetSeconds: typeof raw.tz_offset === "number" ? raw.tz_offset : 0 };
+  }
+  if (typeof raw.is_app_user === "boolean") rec.isAppUser = raw.is_app_user;
+  if (typeof raw.is_admin === "boolean") rec.isAdmin = raw.is_admin;
+  if (typeof raw.is_owner === "boolean" || typeof raw.is_primary_owner === "boolean") rec.isOwner = raw.is_owner === true || raw.is_primary_owner === true;
+  if (typeof raw.is_restricted === "boolean" || typeof raw.is_ultra_restricted === "boolean") rec.isGuest = raw.is_restricted === true || raw.is_ultra_restricted === true;
   return rec;
 }
 

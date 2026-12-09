@@ -196,7 +196,7 @@ client.on("message.created", async (evt, ctx) => {
 | `client.search` | `messages`、`files`、`channels`、`people`、`iterateMessages`、`iterateFiles` |
 | `client.presence` | `watch(userIds, { trackProfileAndDnd })`、`watchProfiles(userIds)`、`getStatus(userId)` |
 | `client.reactions` | `add`、`remove`（重复添加 / 移除不报错） |
-| `client.users` | `resolve(id \| ids)`、`getDnd` |
+| `client.users` | `resolve(id \| ids)`、`getInfo(id \| ids)`（邮箱、职位、时区、`isDeactivated` 等）、`getProfile(id)`（自定义资料字段：Team、Department、Manager）、`getManager(id)`、`getDnd` |
 | `client.channels` | `resolve`、`getHistory`、`iterateHistory`、`getMessages({ channel, timestamps })`、`listDirect` / `iterateDirect({ activeSince })`（我的私信与群聊及其最近活动时间） |
 | `client.activity` | `list({ types, limit, cursor, unreadOnly })`、`iterate({ types, since })`：活动流（提及、私信、线程回复、表情回应），每一项解析为完整消息 |
 
@@ -234,6 +234,15 @@ await handle.unsubscribe();               // 或：await using handle = await cl
 ```typescript
 await client.presence.watchProfiles(["U0123456789", "U0987654321"]);
 client.on("user.profile_changed", (e) => names.set(e.user.id, e.user.displayName ?? e.user.handle));
+```
+
+**用户详情：** `users.getInfo()` 与 `users.resolve()` 共用缓存，额外给出邮箱、职位、时区、头像、管理员 / 访客标记，以及 `isDeactivated`（账号已停用，Slack 里显示「deactivated account」）。Team、Department、Manager 这类自定义资料字段不在这份数据里，用 `users.getProfile()` 按需加载；`users.getManager()` 在调用时才解析 Manager：字段存的是用户 ID 就直接用，存的是邮箱就先搜人、邮箱精确匹配到唯一一人才返回，否则返回 `null`。
+
+```typescript
+const info = await client.users.getInfo("U0123456789");
+if (info?.isDeactivated) console.log(`${info.realName} 已离职`);
+const profile = await client.users.getProfile("U0123456789"); // { fields, team?, department?, managerField? }
+const manager = await client.users.getManager("U0123456789"); // UserInfo | null
 ```
 
 ## 7. 接入 AI Agent 的安全护栏

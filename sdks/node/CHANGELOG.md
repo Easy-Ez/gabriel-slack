@@ -6,6 +6,17 @@ All notable changes to `gabriel-slack` are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- User details (spec §7.2), all read-only:
+  - `users.getInfo(id | ids)` returns `UserInfo` from the cached `users/info` record: `realName`,
+    `firstName`, `lastName`, `email`, `title`, `phone`, `timezone`, `avatarUrl`, `teamId`, `status`
+    and `isAppUser`, `isAdmin`, `isOwner`, `isGuest`, `isDeactivated` (the account was deactivated).
+  - `users.getProfile(id)` loads custom profile fields on demand (`users.profile.get`, labelled with
+    the workspace definitions from `team.profile.get`): `fields`, plus `team`, `department` and
+    `managerField` picked by label. Cached five minutes.
+  - `users.getManager(id)` resolves the manager field lazily to a `UserInfo`: a user ID or mention is
+    used directly; an email is looked up with a people search and accepted only on an exact match.
+
 ## [0.11.0] - 2026-12-07
 
 ### Added

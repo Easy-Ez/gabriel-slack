@@ -27,6 +27,7 @@ export type {
   ActivityItem,
   ActivityType,
   DirectConversation,
+  ProfileField,
   FileInfo,
   HistoryMessage,
   SearchMessageHit,
@@ -39,6 +40,8 @@ export type {
   UploadManyOptions,
   UploadManyResult,
   UploadOptions,
+  UserInfo,
+  UserProfile,
   WatchedThread,
 } from "./client/apis.js";
 export { MAX_FILES_PER_MESSAGE } from "./client/apis.js";

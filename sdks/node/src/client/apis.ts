@@ -5,7 +5,8 @@ import { GabrielError } from "../errors.js";
 import { attachmentEntityIds, attributionUserIds, extractLinkPreviews, extractMentions, mentionReasonsOf, renderMessageMarkdown, toFileRefs } from "../events/normalize.js";
 import { parseAttribution, splitAttribution, type AttributionOverride, type MessageAttribution, type RenderedAttribution } from "../markdown/attribution.js";
 import { DEFAULT_CHUNK_BUDGET, measureMarkdown } from "../markdown/chunker.js";
-import type { ChannelRef, DndInfo, FileRef, LinkPreview, Mention, MentionReason, UserRef } from "../events/types.js";
+import type { ChannelRef, DndInfo, FileRef, LinkPreview, Mention, MentionReason, UserRef, UserStatus } from "../events/types.js";
+import { LruCache } from "../util/lru.js";
 import { toChannelRecord, toUserRecord, type Hydrator, type UserRecord } from "./hydrator.js";
 import { assertChannelId, assertFileId, assertNonEmptyString, assertTs, assertUserId, compareTs, isTs, normalizeEmoji } from "../util/validate.js";
 
@@ -902,8 +903,109 @@ export class ReactionsApi {
 // ---------------------------------------------------------------------------------------------
 // users & channels
 
+/** Everything the cached `users/info` record says about a user (spec §7.2). */
+export interface UserInfo extends UserRef {
+  realName?: string;
+  firstName?: string;
+  lastName?: string;
+  email?: string;
+  title?: string;
+  phone?: string;
+  /** IANA zone, Slack's label for it and the UTC offset in seconds. */
+  timezone?: { id: string; label?: string; offsetSeconds: number };
+  avatarUrl?: string;
+  /** The user's workspace. */
+  teamId?: string;
+  status: UserStatus;
+  isBot: boolean;
+  isAppUser: boolean;
+  isExternal: boolean;
+  isAdmin: boolean;
+  /** Owner or primary owner of the workspace. */
+  isOwner: boolean;
+  /** Multi- or single-channel guest. */
+  isGuest: boolean;
+  /** The account was deactivated (Slack shows "You are viewing the archives of a deactivated account"). */
+  isDeactivated: boolean;
+}
+
+/** A custom profile field with a value, labelled by the workspace field definitions. */
+export interface ProfileField {
+  /** Field ID (`Xf…`). */
+  id: string;
+  /** Label shown in Slack; the ID when the definition is unknown. */
+  label: string;
+  /** Slack field type: `text`, `user`, `date`, `link`, `options_list`, … */
+  type: string;
+  value: string;
+  alt?: string;
+  /** Hidden from the profile in the Slack UI (typically synced from an identity provider). */
+  isHidden?: boolean;
+}
+
+/** Custom profile fields of a user, loaded on demand (spec §7.2). */
+export interface UserProfile {
+  userId: string;
+  fields: ProfileField[];
+  /** Value of the field labelled "Team". */
+  team?: string;
+  /** Value of the field labelled "Department". */
+  department?: string;
+  /** The manager field as stored: a user ID, an email or a name. `users.getManager()` resolves it. */
+  managerField?: ProfileField;
+}
+
+interface FieldDef {
+  id: string;
+  label: string;
+  type: string;
+  isHidden: boolean;
+  fieldName?: string;
+}
+
+const FIELD_DEFS_TTL_MS = 60 * 60_000;
+const PROFILE_TTL_MS = 5 * 60_000;
+const USER_ID_VALUE = /^[UW][A-Z0-9]{2,30}$/;
+/** In free text, only a mention or an ID-shaped token (8+ characters with a digit) counts as a user ID. */
+const USER_MENTION_VALUE = /^<@([UW][A-Z0-9]{2,30})(?:\|[^>]*)?>$/;
+const TEXT_USER_ID_VALUE = /^[UW](?=[A-Z0-9]*\d)[A-Z0-9]{7,30}$/;
+const EMAIL_VALUE = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
+
+const labelKey = (label: string): string => label.trim().replace(/\*+$/, "").trim().toLowerCase();
+
+/** First field matching `pred`; visible fields win over hidden ones. */
+function pickField(fields: ProfileField[], pred: (f: ProfileField) => boolean): ProfileField | undefined {
+  return fields.find((f) => pred(f) && !f.isHidden) ?? fields.find(pred);
+}
+
+function userInfo(rec: UserRecord): UserInfo {
+  const info: UserInfo = {
+    ...userRef(rec, rec.id),
+    status: rec.status,
+    isBot: rec.isBot === true,
+    isAppUser: rec.isAppUser === true,
+    isExternal: rec.isExternal === true,
+    isAdmin: rec.isAdmin === true,
+    isOwner: rec.isOwner === true,
+    isGuest: rec.isGuest === true,
+    isDeactivated: rec.deleted === true,
+  };
+  for (const k of ["realName", "firstName", "lastName", "email", "title", "phone", "avatarUrl", "teamId"] as const) {
+    if (rec[k]) info[k] = rec[k];
+  }
+  if (rec.timezone) info.timezone = { ...rec.timezone };
+  return info;
+}
+
 export class UsersApi {
-  constructor(private readonly h: Hydrator) {}
+  private fieldDefs: { at: number; defs: Promise<FieldDef[] | null> } | undefined;
+  private readonly profiles = new LruCache<string, Promise<UserProfile>>(2_000, PROFILE_TTL_MS);
+
+  constructor(
+    private readonly h: Hydrator,
+    private readonly core: GabrielCore,
+    private readonly search: SearchApi,
+  ) {}
 
   resolve(id: string): Promise<UserRef | null>;
   resolve(ids: string[]): Promise<Array<UserRef | null>>;
@@ -918,6 +1020,42 @@ export class UsersApi {
     return rec ? userRef(rec, id) : null;
   }
 
+  /** Details from the cached `users/info` record, including `isDeactivated`, `email` and `title`. */
+  getInfo(id: string): Promise<UserInfo | null>;
+  getInfo(ids: string[]): Promise<Array<UserInfo | null>>;
+  async getInfo(idOrIds: string | string[]): Promise<UserInfo | null | Array<UserInfo | null>> {
+    if (Array.isArray(idOrIds)) {
+      const recs = await this.h.users.loadMany(idOrIds.map((id) => assertUserId(id)));
+      return recs.map((r) => (r ? userInfo(r) : null));
+    }
+    const rec = await this.h.users.load(assertUserId(idOrIds));
+    return rec ? userInfo(rec) : null;
+  }
+
+  /** Custom profile fields (Team, Department, Manager, …): one `users.profile.get` call, cached five minutes. */
+  async getProfile(id: string): Promise<UserProfile> {
+    const userId = assertUserId(id);
+    const cached = this.profiles.get(userId);
+    if (cached) return cached;
+    const p = this.loadProfile(userId);
+    this.profiles.set(userId, p);
+    p.catch(() => {
+      if (this.profiles.get(userId) === p) this.profiles.delete(userId);
+    });
+    return p;
+  }
+
+  /**
+   * The manager named in the user's profile, loaded only when asked for. `null` when the profile has
+   * no manager field or its value (a user ID or an email) does not resolve to exactly one user.
+   */
+  async getManager(id: string): Promise<UserInfo | null> {
+    const field = (await this.getProfile(id)).managerField;
+    if (!field) return null;
+    const managerId = await this.resolveUserValue(field.value, field.type === "user");
+    return managerId ? this.getInfo(managerId) : null;
+  }
+
   getDnd(id: string): Promise<DndInfo>;
   getDnd(ids: string[]): Promise<Record<string, DndInfo>>;
   async getDnd(idOrIds: string | string[]): Promise<DndInfo | Record<string, DndInfo>> {
@@ -925,6 +1063,74 @@ export class UsersApi {
     const id = assertUserId(idOrIds);
     const map = await this.h.fetchDnd([id]);
     return map[id] ?? { enabled: false, nextStartTs: 0, nextEndTs: 0 };
+  }
+
+  private async loadProfile(userId: string): Promise<UserProfile> {
+    const [res, defs] = await Promise.all([
+      this.core.callWebApi<{ profile?: { fields?: unknown } }>("users.profile.get", { user: userId }, { reason: "users/getProfile" }),
+      this.loadFieldDefs(),
+    ]);
+    const raw = o(res.profile?.fields);
+    const byId = new Map((defs ?? []).map((d) => [d.id, d]));
+    const order = new Map((defs ?? []).map((d, i) => [d.id, i]));
+    const fields: ProfileField[] = [];
+    for (const [fid, v] of Object.entries(raw)) {
+      const value = s(o(v).value);
+      if (!value) continue;
+      const def = byId.get(fid);
+      const alt = s(o(v).alt);
+      fields.push({ id: fid, label: def?.label ?? fid, type: def?.type ?? "text", value, ...(alt ? { alt } : {}), ...(def ? { isHidden: def.isHidden } : {}) });
+    }
+    fields.sort((a, b) => (order.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (order.get(b.id) ?? Number.MAX_SAFE_INTEGER));
+    const labelled = (...labels: string[]) => (f: ProfileField) => labels.includes(labelKey(f.label));
+    const team = pickField(fields, labelled("team"))?.value;
+    const department = pickField(fields, labelled("department"))?.value;
+    const managerField =
+      pickField(fields, (f) => f.type === "user" && (labelKey(f.label) === "manager" || byId.get(f.id)?.fieldName === "managerId")) ??
+      pickField(fields, labelled("manager", "reports to"));
+    return { userId, fields, ...(team ? { team } : {}), ...(department ? { department } : {}), ...(managerField ? { managerField } : {}) };
+  }
+
+  /** Workspace profile field definitions, shared by every lookup for an hour; `null` when unavailable. */
+  private loadFieldDefs(): Promise<FieldDef[] | null> {
+    const now = Date.now();
+    if (this.fieldDefs && now - this.fieldDefs.at < FIELD_DEFS_TTL_MS) return this.fieldDefs.defs;
+    const entry = {
+      at: now,
+      defs: this.core
+        .callWebApi<{ profile?: { fields?: unknown } }>("team.profile.get", {}, { reason: "users/getProfile" })
+        .then((r) =>
+          (Array.isArray(r.profile?.fields) ? (r.profile.fields as unknown[]) : []).flatMap((x): FieldDef[] => {
+            const f = o(x);
+            const id = s(f.id);
+            if (!id) return [];
+            const fieldName = s(f.field_name);
+            return [{ id, label: s(f.label) ?? id, type: s(f.type) ?? "text", isHidden: f.is_hidden === true, ...(fieldName ? { fieldName } : {}) }];
+          }),
+        )
+        .catch(() => {
+          // Retry on the next lookup rather than keeping the failure for an hour.
+          if (this.fieldDefs === entry) this.fieldDefs = undefined;
+          return null;
+        }),
+    };
+    this.fieldDefs = entry;
+    return entry.defs;
+  }
+
+  /** A user ID, or an email that matches exactly one person search hit. */
+  private async resolveUserValue(value: string, isUserField: boolean): Promise<string | undefined> {
+    const first = value.split(",")[0]!.trim();
+    const mention = USER_MENTION_VALUE.exec(first);
+    if (mention) return mention[1];
+    if ((isUserField ? USER_ID_VALUE : TEXT_USER_ID_VALUE).test(first)) return first;
+    if (!EMAIL_VALUE.test(first)) return undefined;
+    const hits = await this.search.people(first, { count: 5 });
+    const ids = hits.items.map((u) => u.id).filter((x) => x.length > 0);
+    if (ids.length === 0) return undefined;
+    const infos = await this.h.users.loadMany(ids);
+    const exact = infos.filter((r): r is UserRecord => r !== null && r.email?.toLowerCase() === first.toLowerCase());
+    return exact.length === 1 ? exact[0]!.id : undefined;
   }
 }
 

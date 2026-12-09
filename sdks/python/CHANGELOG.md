@@ -6,6 +6,18 @@ All notable changes to the Python SDK are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- User details (spec §7.2), all read-only:
+  - `users.get_info(id or ids)` returns `UserInfo` from the cached `users/info` record: `real_name`,
+    `first_name`, `last_name`, `email`, `title`, `phone`, `timezone` (`UserTimezone`), `avatar_url`,
+    `team_id`, `status` and `is_app_user`, `is_admin`, `is_owner`, `is_guest`, `is_deactivated`
+    (the account was deactivated).
+  - `users.get_profile(id)` loads custom profile fields on demand (`users.profile.get`, labelled
+    with the workspace definitions from `team.profile.get`): `fields`, plus `team`, `department` and
+    `manager_field` picked by label. Cached five minutes.
+  - `users.get_manager(id)` resolves the manager field lazily to a `UserInfo`: a user ID or mention
+    is used directly; an email is looked up with a people search and accepted only on an exact match.
+
 ## [0.11.0] - 2026-12-07
 
 ### Added
