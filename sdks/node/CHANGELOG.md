@@ -6,6 +6,8 @@ All notable changes to `gabriel-slack` are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-09
+
 ### Added
 - User details (spec §7.2), all read-only:
   - `users.getInfo(id | ids)` returns `UserInfo` from the cached `users/info` record: `realName`,
