@@ -6,6 +6,8 @@ All notable changes to `gabriel-slack` are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-16
+
 ### Added
 - `LinkPreview.forwarded` (spec §6.5): set when the sender forwarded a Slack message
   (`is_msg_unfurl` and `is_share`), with `author` (`id`, `displayName`), `channelId`, `ts` and
