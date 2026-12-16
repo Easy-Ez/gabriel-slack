@@ -1,0 +1,88 @@
+{
+  "description": "Forwarding a message that has only files: the body is empty, the preview has no text and its files are in forwarded.files, not in files; the author's name comes from the resolver before author_name",
+  "context": {
+    "selfUserId": "U0SELF00001",
+    "mySubteams": [
+      "S0ONCALL001"
+    ],
+    "entities": {
+      "users": {
+        "U0ALICE0001": "Alice",
+        "U0BOB000001": "Bob",
+        "U0SELF00001": "Me"
+      },
+      "channels": {
+        "C0GENERAL01": "general",
+        "D0ALICEDM01": "@Alice"
+      },
+      "usergroups": {
+        "S0ONCALL001": "oncall"
+      }
+    }
+  },
+  "frame": {
+    "type": "message",
+    "channel": "C0GENERAL01",
+    "user": "U0ALICE0001",
+    "text": "",
+    "ts": "1800000006.000100",
+    "attachments": [
+      {
+        "id": 1,
+        "is_msg_unfurl": true,
+        "is_share": true,
+        "from_url": "https://your-workspace.slack.com/archives/D0BOBDM0001/p1800000001000100",
+        "channel_id": "D0BOBDM0001",
+        "channel_team": "T0123456789",
+        "ts": "1800000001.000100",
+        "author_id": "U0BOB000001",
+        "author_name": "bob.example",
+        "author_subname": "Bob E.",
+        "text": "",
+        "blocks": [],
+        "files": [
+          {
+            "id": "F0IMAGE0001",
+            "name": "shot.png",
+            "title": "Screenshot",
+            "mimetype": "image/png",
+            "size": 1234,
+            "url_private": "https://files.slack.com/files-pri/T0123456789-F0IMAGE0001/shot.png"
+          }
+        ],
+        "footer": "Slack Conversation",
+        "fallback": "[no preview available]"
+      }
+    ]
+  },
+  "expected": {
+    "type": "message.created",
+    "text": "",
+    "markdown": "",
+    "files": [],
+    "linkPreviews": [
+      {
+        "url": "https://your-workspace.slack.com/archives/D0BOBDM0001/p1800000001000100",
+        "serviceName": "Slack",
+        "forwarded": {
+          "author": {
+            "id": "U0BOB000001",
+            "displayName": "Bob"
+          },
+          "channelId": "D0BOBDM0001",
+          "ts": "1800000001.000100",
+          "files": [
+            {
+              "id": "F0IMAGE0001",
+              "name": "shot.png",
+              "title": "Screenshot",
+              "mimeType": "image/png",
+              "size": 1234,
+              "urlPrivate": "https://files.slack.com/files-pri/T0123456789-F0IMAGE0001/shot.png"
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

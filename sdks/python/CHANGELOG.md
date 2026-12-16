@@ -6,6 +6,22 @@ All notable changes to the Python SDK are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `LinkPreview.forwarded` (spec §6.5): set when the sender forwarded a Slack message
+  (`is_msg_unfurl` and `is_share`), with `author` (`id`, `display_name`), `channel_id`, `ts` and
+  `files` of the original message; `text` is then what its author wrote. The author's name is looked
+  up like a sender's. Given wherever `link_previews` are: `message.created`, `message.updated`,
+  history, threads, activity and search. Types `ForwardedMessage` and `ForwardedAuthor`
+  are exported.
+
+### Changed
+- `to_llm_context()` lists forwarded messages in a `<forwarded_messages>` section with their author
+  and files, instead of among the `<link_previews>` labelled as generated automatically. If your system
+  prompt names the untrusted sections, add this one.
+- `threads.get_context().formatted_transcript` shows the full text and the file names of forwarded
+  messages under `[forwarded message from <author> <url>]:`, and no longer writes `_(empty)_` for a
+  message that only forwards another. Other link previews are unchanged.
+
 ## [0.12.0] - 2026-12-09
 
 ### Added

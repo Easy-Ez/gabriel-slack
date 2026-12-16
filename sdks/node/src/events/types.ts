@@ -59,6 +59,19 @@ export interface LinkPreview {
   title?: string;
   /** Preview body as standard Markdown. */
   text?: string;
+  /** Set when the sender forwarded this Slack message: `text` is then what its author wrote. */
+  forwarded?: ForwardedMessage;
+}
+
+/** A Slack message the sender forwarded (spec/behavior.md §6.5). Its text is in {@link LinkPreview.text}. */
+export interface ForwardedMessage {
+  /** Who wrote the forwarded message; absent when Slack names nobody. At least one of the two is set. */
+  author?: { id?: string; displayName?: string };
+  /** Where the forwarded message is. */
+  channelId?: string;
+  ts?: string;
+  /** Files of the forwarded message, as in `message.files`; empty when none. */
+  files: FileRef[];
 }
 
 export interface Mention {

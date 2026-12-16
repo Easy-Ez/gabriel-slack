@@ -1,5 +1,5 @@
 {
-  "description": "A shared Slack message (is_msg_unfurl) becomes a link preview with serviceName Slack; its blocks render like the body",
+  "description": "A forwarded Slack message (is_msg_unfurl and is_share) becomes a link preview with serviceName Slack and forwarded (author, channel, ts); its blocks render like the body",
   "context": {
     "selfUserId": "U0SELF00001",
     "mySubteams": [
@@ -72,7 +72,16 @@
       {
         "url": "https://your-workspace.slack.com/archives/C0GENERAL01/p1800000001000100",
         "serviceName": "Slack",
-        "text": "deploy finished, thanks @Me"
+        "text": "deploy finished, thanks @Me",
+        "forwarded": {
+          "author": {
+            "id": "U0BOB000001",
+            "displayName": "Bob"
+          },
+          "channelId": "C0GENERAL01",
+          "ts": "1800000001.000100",
+          "files": []
+        }
       }
     ]
   }

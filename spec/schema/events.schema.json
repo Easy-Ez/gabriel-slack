@@ -223,10 +223,54 @@
         "text": {
           "type": "string",
           "description": "Preview body as standard Markdown."
+        },
+        "forwarded": {
+          "$ref": "#/$defs/ForwardedMessage",
+          "description": "Set when the sender forwarded this Slack message (is_msg_unfurl and is_share): text is then what its author wrote."
         }
       },
       "required": [
         "url"
+      ],
+      "additionalProperties": false
+    },
+    "ForwardedMessage": {
+      "type": "object",
+      "description": "A Slack message forwarded by the sender (spec/behavior.md §6.5).",
+      "properties": {
+        "author": {
+          "type": "object",
+          "description": "Who wrote the forwarded message; absent when Slack names nobody.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "displayName": {
+              "type": "string",
+              "description": "Resolved name of id, else author_name, else author_subname."
+            }
+          },
+          "minProperties": 1,
+          "additionalProperties": false
+        },
+        "channelId": {
+          "type": "string",
+          "description": "Channel of the forwarded message."
+        },
+        "ts": {
+          "type": "string",
+          "description": "Timestamp of the forwarded message."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FileRef"
+          },
+          "description": "Files of the forwarded message; empty when none. Not repeated in the message's own files."
+        }
+      },
+      "required": [
+        "files"
       ],
       "additionalProperties": false
     },

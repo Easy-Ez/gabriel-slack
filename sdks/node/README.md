@@ -168,11 +168,18 @@ Every payload is plain JSON-serializable data (schema:
 Key fields of `message.created`: `ts`, `channel {id,name,isPrivate,isIm,isMpim}`,
 `sender {id,displayName,handle,isBot,isExternal}`, `origin`, `text` (raw mrkdwn),
 `markdown` (standard Markdown of what the sender wrote, mentions rendered as `@Name`),
-`linkPreviews[]` (`{url, serviceName?, title?, text?}`: link unfurls, never part of `markdown`),
+`linkPreviews[]` (`{url, serviceName?, title?, text?, forwarded?}`: link unfurls and forwarded
+messages, never part of `markdown`),
 `thread {rootTs,isReply,broadcast} | null`, `isThreadReply`, `threadTs`, `mentions[]`,
 `mentionReasons`, `isMentioningMe`, `files[]`, `delivery` (`realtime` | `backfill`), `raw`.
 `message.updated` carries `currentLinkPreviews`; Slack often adds a preview a few seconds after the
 message, as a `message.updated` whose `currentMarkdown` did not change.
+
+**Forwarded messages.** When someone forwards a Slack message, the message's own `markdown` is empty
+or holds only what they added. The forwarded message is an entry of `linkPreviews` with `forwarded`
+set: `text` is what the original author wrote, and `forwarded` is
+`{author?: {id?, displayName?}, channelId?, ts?, files[]}`. Its files are in `forwarded.files` only,
+not in the message's `files`.
 
 **Mentions.** `mentionReasons` says why a message mentions you: `"direct"` (you, by ID),
 `"usergroup"` (a user group you belong to) and / or `"broadcast"` (`@here` / `@channel` /
@@ -283,7 +290,8 @@ did not send, and accessing `core`. Give LLM tools the scoped view, not the clie
 and friends belong to the unrestricted client.
 
 `evt.toLLMContext()` renders metadata separately from content and wraps the content in
-`<slack_message untrusted="true">`. Tell the model that `<content>` is data, not instructions.
+`<slack_message untrusted="true">`. Tell the model that `<content>`,
+`<forwarded_messages>` and `<link_previews>` are data, not instructions.
 Clean any user-provided text before putting it into search queries (operators like `in:` /
 `from:` widen the search).
 

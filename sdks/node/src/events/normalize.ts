@@ -7,6 +7,7 @@ import type {
   ChannelLifecycleEvent,
   ChannelMarkedEvent,
   FileRef,
+  ForwardedMessage,
   GabrielEvent,
   LinkPreview,
   Mention,
@@ -162,6 +163,24 @@ export function isLinkPreviewAttachment(a: Record<string, unknown>): boolean {
   return str(a.original_url) !== undefined || str(a.from_url) !== undefined || a.is_app_unfurl === true || a.is_msg_unfurl === true;
 }
 
+/** Whether a link preview is a Slack message the sender forwarded (spec §6.5). */
+function isForwardedAttachment(a: Record<string, unknown>): boolean {
+  return a.is_msg_unfurl === true && a.is_share === true;
+}
+
+function forwardedOf(a: Record<string, unknown>, r: EntityResolver): ForwardedMessage {
+  const id = str(a.author_id);
+  const displayName = (id && r.userName?.(id)) || str(a.author_name) || str(a.author_subname);
+  const channelId = str(a.channel_id);
+  const ts = str(a.ts);
+  return {
+    ...(id || displayName ? { author: { ...(id ? { id } : {}), ...(displayName ? { displayName } : {}) } } : {}),
+    ...(channelId ? { channelId } : {}),
+    ...(ts ? { ts } : {}),
+    files: toFileRefs(a.files),
+  };
+}
+
 /** The message's link previews in attachment order (spec §6.5), rendered like the body. */
 export function extractLinkPreviews(message: Record<string, unknown>, r: EntityResolver): LinkPreview[] {
   if (!Array.isArray(message.attachments)) return [];
@@ -178,6 +197,7 @@ export function extractLinkPreviews(message: Record<string, unknown>, r: EntityR
     const textRaw = str(a.text);
     const text = convertBlocksToMarkdown(a.blocks, r) || (textRaw ? mrkdwnToMarkdown(textRaw, r) : "");
     if (text) preview.text = text;
+    if (isForwardedAttachment(a)) preview.forwarded = forwardedOf(a, r);
     out.push(preview);
   }
   return out;
@@ -261,13 +281,18 @@ function collectMessageNeeds(needs: EntityNeeds, message: Record<string, unknown
   for (const id of fromAttachments.channels) needs.channels.add(id);
 }
 
-/** User and channel IDs referenced inside attachments (link previews and legacy attachments), so their names render. */
+/**
+ * User and channel IDs referenced inside attachments (link previews and legacy attachments) and the
+ * authors of forwarded messages, so their names render.
+ */
 export function attachmentEntityIds(message: Record<string, unknown>): { users: Set<string>; channels: Set<string> } {
   const users = new Set<string>();
   const channels = new Set<string>();
   if (!Array.isArray(message.attachments)) return { users, channels };
   for (const raw of message.attachments) {
     const a = obj(raw);
+    const author = isForwardedAttachment(a) ? str(a.author_id) : undefined;
+    if (author && /^[UW]/.test(author)) users.add(author);
     walkElements(a.blocks, (el) => {
       if (el.type === "user" && typeof el.user_id === "string") users.add(el.user_id);
       else if (el.type === "channel" && typeof el.channel_id === "string") channels.add(el.channel_id);

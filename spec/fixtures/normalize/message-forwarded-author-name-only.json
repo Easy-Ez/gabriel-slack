@@ -1,0 +1,65 @@
+{
+  "description": "A forwarded message without author_id names its author from author_name; the sender's own words stay in markdown",
+  "context": {
+    "selfUserId": "U0SELF00001",
+    "mySubteams": [
+      "S0ONCALL001"
+    ],
+    "entities": {
+      "users": {
+        "U0ALICE0001": "Alice",
+        "U0BOB000001": "Bob",
+        "U0SELF00001": "Me"
+      },
+      "channels": {
+        "C0GENERAL01": "general",
+        "D0ALICEDM01": "@Alice"
+      },
+      "usergroups": {
+        "S0ONCALL001": "oncall"
+      }
+    }
+  },
+  "frame": {
+    "type": "message",
+    "channel": "C0GENERAL01",
+    "user": "U0ALICE0001",
+    "text": "please take a look",
+    "ts": "1800000006.000100",
+    "attachments": [
+      {
+        "id": 1,
+        "is_msg_unfurl": true,
+        "is_share": true,
+        "from_url": "https://your-workspace.slack.com/archives/D0BOBDM0001/p1800000001000100",
+        "channel_id": "D0BOBDM0001",
+        "channel_team": "T0123456789",
+        "ts": "1800000001.000100",
+        "author_name": "Build Bot",
+        "author_subname": "Builds",
+        "text": "build 128 failed",
+        "fallback": "[shared message]"
+      }
+    ]
+  },
+  "expected": {
+    "type": "message.created",
+    "markdown": "please take a look",
+    "files": [],
+    "linkPreviews": [
+      {
+        "url": "https://your-workspace.slack.com/archives/D0BOBDM0001/p1800000001000100",
+        "serviceName": "Slack",
+        "text": "build 128 failed",
+        "forwarded": {
+          "author": {
+            "displayName": "Build Bot"
+          },
+          "channelId": "D0BOBDM0001",
+          "ts": "1800000001.000100",
+          "files": []
+        }
+      }
+    ]
+  }
+}

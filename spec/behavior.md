@@ -252,7 +252,7 @@ An attachment is a **link preview** when it has `original_url`, `from_url`, `is_
 `is_msg_unfurl` (a shared Slack message). Other attachments (for example legacy attachments posted
 by bots, which carry none of these) keep being rendered into `markdown` as before.
 
-Each preview becomes `{ url, serviceName?, title?, text? }`, in attachment order:
+Each preview becomes `{ url, serviceName?, title?, text?, forwarded? }`, in attachment order:
 
 | Field | Source |
 | :--- | :--- |
@@ -260,6 +260,24 @@ Each preview becomes `{ url, serviceName?, title?, text? }`, in attachment order
 | `serviceName` | `"Slack"` for a shared Slack message (`is_msg_unfurl`), else `service_name`; absent when missing (app unfurls such as GitHub's usually have none) |
 | `title` | `title`, rendered like `markdown` (§6.4); absent when empty |
 | `text` | the attachment `blocks` rendered like `markdown`, else `text` rendered the same way; absent when empty |
+| `forwarded` | the forwarded message (below); present only when both `is_msg_unfurl` and `is_share` are `true` |
+
+When the sender **forwards** a Slack message, the attachment carries `is_share` as well as
+`is_msg_unfurl`, and the message's own `text` is empty or holds only what the sender added. Its
+preview then has `forwarded: { author?, channelId?, ts?, files }`, and `text` is what the original
+author wrote:
+
+| Field | Source |
+| :--- | :--- |
+| `author.id` | `author_id`; absent when missing |
+| `author.displayName` | the resolved name of `author_id` (the same name as `sender.displayName`), else `author_name`, else `author_subname`; absent when there is none |
+| `channelId`, `ts` | `channel_id`, `ts`: where the forwarded message is; absent when missing |
+| `files` | the attachment's `files`, in the form of `message.created.files`; always present, empty when there is none |
+
+`author` is absent when it would have neither field. `is_share` alone decides: links in the body are
+not compared, and an `is_msg_unfurl` attachment without it is an ordinary preview without
+`forwarded`. A forwarded message with files and no text still yields its preview, without `text`.
+Forwarded files are never part of the message's own `files`.
 
 * `message.created.linkPreviews` and `message.updated.currentLinkPreviews` are always present
   (empty arrays when there is none); `markdown` / `currentMarkdown` / `previousMarkdown` never
@@ -269,7 +287,10 @@ Each preview becomes `{ url, serviceName?, title?, text? }`, in attachment order
   `currentLinkPreviews`.
 * History, thread, activity and search messages carry `linkPreviews` by the same rules (§10.2).
 * `toLLMContext()` lists previews in their own section inside the untrusted envelope, marked as
-  generated automatically and not written by the sender (§11).
+  generated automatically and not written by the sender, and forwarded messages in another one (§11).
+* The formatted transcript of a thread gives each ordinary preview one line without its text. A
+  forwarded message follows the sender's own words as `[forwarded message from <author> <url>]:`
+  (`[forwarded message <url>]:` without an author), then its full text and its file names, indented.
 
 ## 7. Subscriptions
 
@@ -594,7 +615,9 @@ An `attribution` override, if given, is also passed and refused before the hook 
 `toLLMContext()` separates metadata from body and marks the body as untrusted; sequences that
 could close the envelope are neutralized. Link previews (§6.5) follow the body in their own
 `<link_previews>` section, still inside the envelope, labelled as generated automatically and not
-written by the sender.
+written by the sender. Forwarded messages (`forwarded`, §6.5) are not listed there but in a
+`<forwarded_messages>` section before it, also inside the envelope, labelled as forwarded by the
+sender and written by the named author, with the name and type of each file.
 
 ## 12. Errors
 

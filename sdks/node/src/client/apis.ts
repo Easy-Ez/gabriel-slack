@@ -119,18 +119,31 @@ function formatTime(ts: string): string {
   return d.toISOString().replace("T", " ").replace(/\.\d+Z$/, "Z");
 }
 
+function previewLines(p: LinkPreview): string[] {
+  const link = p.url ? ` <${p.url}>` : "";
+  if (!p.forwarded) return [`  [link preview, auto-generated: ${[p.serviceName, p.title?.replace(/\s+/g, " ")].filter(Boolean).join(" — ") || "untitled"}${link}]`];
+  const { author, files } = p.forwarded;
+  const who = (author?.displayName ?? author?.id)?.replace(/\s+/g, " ");
+  return [
+    `  [forwarded message${who ? ` from ${who}` : ""}${link}]:`,
+    ...(p.text ? p.text.split("\n").map((l) => `    ${l}`) : []),
+    ...(files.length ? [`    [files: ${files.map((f) => f.name).join(", ")}]`] : []),
+  ];
+}
+
 export function formatTranscript(channel: ChannelRef, rootTs: string, messages: ThreadMessage[]): string {
   const where = channel.isIm ? `direct message ${channel.name ?? channel.id}` : `#${channel.name ?? channel.id}`;
   const lines = [`Thread in ${where} (root ${rootTs}), ${messages.length} message(s):`, ""];
   for (const m of messages) {
     const who = m.sender.displayName ?? m.sender.name ?? m.sender.id;
     const handle = m.sender.handle ? ` (@${m.sender.handle})` : "";
-    const body = m.isDeleted ? "_(message deleted)_" : m.markdown || (m.files.length ? "" : "_(empty)_");
+    const forwards = m.linkPreviews.some((p) => p.forwarded);
+    const body = m.isDeleted ? "_(message deleted)_" : m.markdown || (m.files.length || forwards ? "" : "_(empty)_");
     const files = m.files.length ? `\n  [files: ${m.files.map((f) => f.name).join(", ")}]` : "";
-    const previews = m.isDeleted ? [] : m.linkPreviews.map((p) => `  [link preview, auto-generated: ${[p.serviceName, p.title?.replace(/\s+/g, " ")].filter(Boolean).join(" — ") || "untitled"}${p.url ? ` <${p.url}>` : ""}]`);
+    const previews = m.isDeleted ? [] : m.linkPreviews.flatMap(previewLines);
     const via = m.attribution ? ` [attribution: ${m.attribution.text.replace(/\s+/g, " ")}]` : "";
     lines.push(`[${formatTime(m.ts)}] ${who}${handle}${via}:`);
-    lines.push(...body.split("\n").map((l) => `  ${l}`));
+    if (body || m.files.length) lines.push(...body.split("\n").map((l) => `  ${l}`));
     if (files) lines.push(files);
     lines.push(...previews);
     lines.push("");

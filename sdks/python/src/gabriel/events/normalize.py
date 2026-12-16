@@ -27,6 +27,8 @@ from .types import (
     ChannelMarkedEvent,
     ChannelRef,
     FileRef,
+    ForwardedAuthor,
+    ForwardedMessage,
     GabrielEvent,
     LinkPreview,
     Mention,
@@ -372,6 +374,22 @@ def is_link_preview_attachment(a: dict[str, Any]) -> bool:
     )
 
 
+def _is_forwarded_attachment(a: dict[str, Any]) -> bool:
+    """Whether a link preview is a Slack message the sender forwarded (spec §6.5)."""
+    return a.get("is_msg_unfurl") is True and a.get("is_share") is True
+
+
+def _forwarded_of(a: dict[str, Any], r: EntityResolver) -> ForwardedMessage:
+    uid = _str(a.get("author_id"))
+    name = (_resolve_user(r, uid) if uid else None) or _str(a.get("author_name")) or _str(a.get("author_subname"))
+    return ForwardedMessage(
+        author=ForwardedAuthor(id=uid, display_name=name) if uid or name else None,
+        channel_id=_str(a.get("channel_id")),
+        ts=_str(a.get("ts")),
+        files=to_file_refs(a.get("files")),
+    )
+
+
 def extract_link_previews(message: dict[str, Any], r: EntityResolver) -> list[LinkPreview]:
     """The message's link previews in attachment order (spec §6.5), rendered like the body."""
     attachments = message.get("attachments")
@@ -394,7 +412,15 @@ def extract_link_previews(message: dict[str, Any], r: EntityResolver) -> list[Li
         title = mrkdwn_to_markdown(title_raw, r) if title_raw else ""
         text_raw = _str(a.get("text"))
         text = convert_blocks_to_markdown(a.get("blocks"), r) or (mrkdwn_to_markdown(text_raw, r) if text_raw else "")
-        out.append(LinkPreview(url=url, service_name=service_name or None, title=title or None, text=text or None))
+        out.append(
+            LinkPreview(
+                url=url,
+                service_name=service_name or None,
+                title=title or None,
+                text=text or None,
+                forwarded=_forwarded_of(a, r) if _is_forwarded_attachment(a) else None,
+            )
+        )
     return out
 
 
@@ -485,11 +511,12 @@ def _collect_message_needs(needs: EntityNeeds, message: dict[str, Any], mentions
 
 
 _TEXT_USER = re.compile(r"<@([UW][A-Z0-9]+)(?:\|[^>]*)?>")
+_HUMAN_ID = re.compile(r"[UW]")
 
 
 def attachment_entity_ids(message: dict[str, Any]) -> tuple[set[str], set[str]]:
-    """User and channel IDs referenced inside attachments (link previews and legacy attachments),
-    so their names render."""
+    """User and channel IDs referenced inside attachments (link previews and legacy attachments)
+    and the authors of forwarded messages, so their names render."""
     users: set[str] = set()
     channels: set[str] = set()
     attachments = message.get("attachments")
@@ -504,6 +531,9 @@ def attachment_entity_ids(message: dict[str, Any]) -> tuple[set[str], set[str]]:
 
     for raw in attachments:
         a = _obj(raw)
+        author = _str(a.get("author_id")) if _is_forwarded_attachment(a) else None
+        if author and _HUMAN_ID.match(author):
+            users.add(author)
         _walk_elements(a.get("blocks"), visit)
         for value in (a.get("pretext"), a.get("title"), a.get("text")):
             if isinstance(value, str):

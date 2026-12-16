@@ -182,9 +182,19 @@ def _format_time(ts: str) -> str:
     return d.strftime("%Y-%m-%d %H:%M:%SZ")
 
 
-def _preview_line(p: LinkPreview) -> str:
+def _preview_lines(p: LinkPreview) -> list[str]:
+    link = f" <{p.url}>" if p.url else ""
+    if p.forwarded is not None:
+        author = p.forwarded.author
+        who = _WHITESPACE_RUN.sub(" ", author.display_name or author.id or "") if author else ""
+        lines = [f"  [forwarded message{f' from {who}' if who else ''}{link}]:"]
+        if p.text:
+            lines.extend(f"    {line}" for line in p.text.split("\n"))
+        if p.forwarded.files:
+            lines.append(f"    [files: {', '.join(f.name for f in p.forwarded.files)}]")
+        return lines
     label = " — ".join(x for x in (p.service_name, _WHITESPACE_RUN.sub(" ", p.title) if p.title else None) if x)
-    return f"  [link preview, auto-generated: {label or 'untitled'}{f' <{p.url}>' if p.url else ''}]"
+    return [f"  [link preview, auto-generated: {label or 'untitled'}{link}]"]
 
 
 def format_transcript(channel: ChannelRef, root_ts: str, messages: list[ThreadMessage]) -> str:
@@ -196,12 +206,13 @@ def format_transcript(channel: ChannelRef, root_ts: str, messages: list[ThreadMe
         if m.is_deleted:
             body = "_(message deleted)_"
         else:
-            body = m.markdown or ("" if m.files else "_(empty)_")
+            body = m.markdown or ("" if m.files or any(p.forwarded for p in m.link_previews) else "_(empty)_")
         files = f"\n  [files: {', '.join(f.name for f in m.files)}]" if m.files else ""
-        previews = [] if m.is_deleted else [_preview_line(p) for p in m.link_previews]
+        previews = [] if m.is_deleted else [line for p in m.link_previews for line in _preview_lines(p)]
         via = f" [attribution: {_WHITESPACE_RUN.sub(' ', m.attribution.text)}]" if m.attribution else ""
         lines.append(f"[{_format_time(m.ts)}] {who}{handle}{via}:")
-        lines.extend(f"  {line}" for line in body.split("\n"))
+        if body or m.files:
+            lines.extend(f"  {line}" for line in body.split("\n"))
         if files:
             lines.append(files)
         lines.extend(previews)

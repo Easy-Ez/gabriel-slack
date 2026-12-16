@@ -101,6 +101,27 @@ class FileRef(_Serializable):
 
 
 @dataclass(kw_only=True, slots=True)
+class ForwardedAuthor(_Serializable):
+    """Who wrote a forwarded message. At least one of the two is set."""
+
+    id: str | None = None
+    display_name: str | None = None
+
+
+@dataclass(kw_only=True, slots=True)
+class ForwardedMessage(_Serializable):
+    """A Slack message the sender forwarded (spec/behavior.md §6.5). Its text is in :attr:`LinkPreview.text`."""
+
+    #: Who wrote the forwarded message; ``None`` when Slack names nobody.
+    author: ForwardedAuthor | None = None
+    #: Where the forwarded message is.
+    channel_id: str | None = None
+    ts: str | None = None
+    #: Files of the forwarded message, as in ``message.files``; empty when none.
+    files: list[FileRef] = field(default_factory=list)
+
+
+@dataclass(kw_only=True, slots=True)
 class LinkPreview(_Serializable):
     """A link preview (unfurl) Slack attached to a message (spec/behavior.md §6.5).
 
@@ -116,6 +137,8 @@ class LinkPreview(_Serializable):
     title: str | None = None
     #: Preview body as standard Markdown.
     text: str | None = None
+    #: Set when the sender forwarded this Slack message: ``text`` is then what its author wrote.
+    forwarded: ForwardedMessage | None = None
 
 
 @dataclass(kw_only=True, slots=True)
@@ -678,6 +701,8 @@ __all__ = [
     "ConnectionReconnectingEvent",
     "DndInfo",
     "FileRef",
+    "ForwardedAuthor",
+    "ForwardedMessage",
     "GabrielEvent",
     "GabrielEventType",
     "GapRange",
