@@ -6,6 +6,8 @@ All notable changes to the Python SDK are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-17
+
 ### Fixed
 - Recovery no longer reports a thread that was deleted as a whole (root and every reply) as a failure
   (spec §10). Slack answers `thread_not_found` for it; there is nothing to recover, so a watched
