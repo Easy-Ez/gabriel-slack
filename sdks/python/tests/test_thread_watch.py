@@ -12,7 +12,13 @@ from gabriel.client.apis import ThreadWatchResult, WatchedThread
 from gabriel.client.client import GabrielClient, RecoveryOptions
 from gabriel.core.types import RawWsFrame
 from gabriel.errors import GabrielError
-from gabriel.events.types import ConnectionGapEvent, MessageCreatedEvent, MessageThreadMetaUpdatedEvent
+from gabriel.events.types import (
+    ConnectionGapEvent,
+    ConnectionReadyEvent,
+    GapThread,
+    MessageCreatedEvent,
+    MessageThreadMetaUpdatedEvent,
+)
 from gabriel.state.store import MemoryStateStore
 from harness import FakeSlack, make_client, message_frame, tick, until
 
@@ -226,6 +232,46 @@ async def test_keeps_recovering_after_a_restart_with_the_same_store(new_client: 
     assert gap["threadsRecovered"] == [{"channel": CH, "threadTs": ROOT}]
     await until(lambda: [t.watermark for t in client.threads.watched()] == ["1800000104.000100"])
     assert [c for c in slack2.calls if WRITE_METHOD.match(c.method)] == []
+
+
+async def test_watched_thread_deleted_as_a_whole_is_not_unrecovered_but_direct_reads_fail(new_client: Factory) -> None:
+    slack = FakeSlack()
+    deleted = False
+
+    def handler(f: dict[str, str], _n: int) -> dict[str, Any]:
+        if not deleted:
+            return {"ok": True, "has_more": False, "messages": []}
+        if f.get("ts") == ROOT:
+            return {"ok": False, "error": "thread_not_found"}
+        reply = {"type": "message", "user": "U0ALICE0001", "text": "reply", "ts": "1800000201.000100"}
+        return {"ok": True, "has_more": False, "messages": [{**reply, "thread_ts": OTHER_ROOT}]}
+
+    slack.on("conversations.replies", handler)
+    _, client = await started(new_client, slack)
+    await client.threads.watch(CH, ROOT)
+    await client.threads.watch(CH, OTHER_ROOT)
+    deleted = True
+    seen: list[tuple[str, str]] = []
+    gaps: list[ConnectionGapEvent] = []
+    ready: list[ConnectionReadyEvent] = []
+    client.on("message.created", lambda e, _ctx: seen.append((e.ts, e.delivery)))
+    client.on(ConnectionGapEvent, lambda e, _ctx: gaps.append(e))
+    client.on(ConnectionReadyEvent, lambda e, _ctx: ready.append(e))
+    before = len(slack.calls_to("conversations.replies"))
+    await cold_reconnect(client, slack)
+    await until(lambda: len(ready) == 1 and len(seen) == 1)
+    assert [c.fields["ts"] for c in slack.calls_to("conversations.replies")[before:]] == [ROOT, OTHER_ROOT]
+    assert seen == [("1800000201.000100", "backfill")]
+    assert len(gaps) == 1
+    assert (gaps[0].recovered, gaps[0].recovered_count, gaps[0].unrecovered) == (True, 1, [])
+    assert gaps[0].threads_recovered == [GapThread(channel=CH, thread_ts=OTHER_ROOT)]
+    assert ready[0].degraded is False
+
+    # Only recovery tolerates it.
+    assert await client.threads.watch(CH, ROOT) == ThreadWatchResult(recovered=0, complete=False)
+    with pytest.raises(GabrielError) as info:
+        await client.threads.get_context(CH, ROOT)
+    assert info.value.raw_slack_error == "thread_not_found"
 
 
 async def test_message_replied_triggers_a_fetch_when_the_reply_does_not_arrive(new_client: Factory) -> None:

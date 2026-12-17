@@ -11,7 +11,7 @@ import pytest
 
 from gabriel import ExtraThread, ExtraThreadsContext
 from gabriel.client.client import GabrielClient, RecoveryOptions
-from gabriel.events.types import ConnectionGapEvent, GapRange, GapThread, MessageCreatedEvent
+from gabriel.events.types import ConnectionGapEvent, ConnectionReadyEvent, GapRange, GapThread, MessageCreatedEvent
 from gabriel.state.store import MemoryStateStore
 from harness import TEAM, FakeSlack, make_client, message_frame, tick, until
 
@@ -59,16 +59,24 @@ def fake_slack() -> FakeSlack:
     return FakeSlack().on("conversations.history", lambda _f, _n: {"ok": True, "has_more": False, "messages": []})
 
 
-def serve_threads(slack: FakeSlack, threads: dict[str, list[str]], fail: frozenset[str] = frozenset()) -> None:
+def serve_threads(
+    slack: FakeSlack,
+    threads: dict[str, list[str]],
+    fail: frozenset[str] = frozenset(),
+    deleted: frozenset[str] = frozenset(),
+) -> None:
     """Threads whose replies honour ``oldest`` / ``inclusive=false``; ``fail`` answers an error.
 
     The error is not retryable, so a failure is reported at once: a transient one (``internal_error``)
     would be retried with jittered backoff for up to ~3.5 s, longer than ``until()`` waits.
+    ``deleted`` threads are gone as a whole (root and every reply): Slack answers ``thread_not_found``.
     """
 
     def handler(f: dict[str, str], _n: int) -> dict[str, Any]:
         root = f.get("ts", "")
         if root in fail:
+            return {"ok": False, "error": "channel_not_found"}
+        if root in deleted:
             return {"ok": False, "error": "thread_not_found"}
         oldest = f.get("oldest")
         newer = [ts for ts in threads.get(root, []) if not oldest or float(ts) > float(oldest)]
@@ -311,6 +319,53 @@ async def test_failed_thread_goes_to_unrecovered_without_affecting_others(new_cl
     assert (gap.recovered, gap.recovered_count) == (False, 2)
     assert gap.threads_recovered == [GapThread(channel=CH, thread_ts=OLD), GapThread(channel=CH, thread_ts=OLD3)]
     assert gap.unrecovered == [GapRange(channel=CH, thread_ts=OLD2, from_ts="1800000250.000100", reason="api_error")]
+
+
+async def test_thread_deleted_as_a_whole_is_not_unrecovered(new_client: Factory) -> None:
+    slack = fake_slack()
+    serve_threads(slack, {OLD2: ["1800000201.000100"]}, deleted=frozenset({OLD}))
+    threads = [ExtraThread(channel=CH, thread_ts=ts, after=ts) for ts in (OLD, OLD2)]
+    client, seen = await with_watermark(
+        new_client, slack, recovery=RecoveryOptions(extra_threads=lambda _ctx: list(threads))
+    )
+    ready: list[ConnectionReadyEvent] = []
+    client.on(ConnectionReadyEvent, lambda e, _ctx: ready.append(e))
+    await cold_reconnect(client, slack)
+    await until(lambda: len(ready) == 1 and len(seen.created) == 1)
+    assert [c.fields["ts"] for c in slack.calls_to("conversations.replies")] == [OLD, OLD2]
+    assert [(e.ts, e.delivery) for e in seen.created] == [("1800000201.000100", "backfill")]
+    assert len(seen.gaps) == 1
+    gap = seen.gaps[0]
+    assert (gap.recovered, gap.recovered_count, gap.truncated, gap.unrecovered) == (True, 1, False, [])
+    assert gap.threads_recovered == [GapThread(channel=CH, thread_ts=OLD2)]
+    assert ready[0].degraded is False
+
+
+async def test_replies_read_before_the_thread_was_deleted_are_delivered(new_client: Factory) -> None:
+    slack = fake_slack()
+
+    def handler(f: dict[str, str], _n: int) -> dict[str, Any]:
+        if f.get("cursor"):
+            return {"ok": False, "error": "thread_not_found"}
+        reply = {"type": "message", "user": "U0ALICE0001", "text": "reply", "ts": "1800000101.000100", "thread_ts": OLD}
+        return {"ok": True, "has_more": True, "response_metadata": {"next_cursor": "page2"}, "messages": [reply]}
+
+    slack.on("conversations.replies", handler)
+    client, seen = await with_watermark(
+        new_client,
+        slack,
+        recovery=RecoveryOptions(extra_threads=lambda _ctx: [ExtraThread(channel=CH, thread_ts=OLD, after=OLD)]),
+    )
+    ready: list[ConnectionReadyEvent] = []
+    client.on(ConnectionReadyEvent, lambda e, _ctx: ready.append(e))
+    await cold_reconnect(client, slack)
+    await until(lambda: len(ready) == 1 and len(seen.created) == 1)
+    assert len(slack.calls_to("conversations.replies")) == 2
+    assert [e.ts for e in seen.created] == ["1800000101.000100"]
+    gap = seen.gaps[0]
+    assert (gap.recovered, gap.recovered_count, gap.unrecovered) == (True, 1, [])
+    assert gap.threads_recovered == [GapThread(channel=CH, thread_ts=OLD)]
+    assert ready[0].degraded is False
 
 
 async def test_drops_invalid_entries_and_truncates(new_client: Factory) -> None:

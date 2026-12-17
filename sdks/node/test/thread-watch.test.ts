@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { GabrielClient } from "../src/client/client.js";
-import type { ConnectionGapEvent, MessageCreatedEvent, MessageThreadMetaUpdatedEvent } from "../src/events/types.js";
+import type { ConnectionGapEvent, ConnectionReadyEvent, MessageCreatedEvent, MessageThreadMetaUpdatedEvent } from "../src/events/types.js";
 import { MemoryStateStore } from "../src/state/store.js";
 import { FakeSlack, makeClient, messageFrame, tick, until } from "./harness.js";
 
@@ -160,6 +160,38 @@ describe("threads.watch (local-only thread watch)", () => {
     expect(gaps[0]).toMatchObject({ cause: "cold_resync", recovered: true, threadsRecovered: [{ channel: CH, threadTs: ROOT }] });
     await until(() => client.threads.watched()[0]?.watermark === "1800000104.000100");
     expect(slack2.calls.filter((c) => WRITE_METHOD.test(c.method))).toEqual([]);
+  });
+
+  it("does not count a watched thread deleted as a whole as unrecovered; direct reads still fail", async () => {
+    const slack = new FakeSlack();
+    let deleted = false;
+    slack.on("conversations.replies", (f) => {
+      if (!deleted) return { ok: true, has_more: false, messages: [] };
+      if (f.ts === ROOT) return { ok: false, error: "thread_not_found" };
+      return { ok: true, has_more: false, messages: [{ type: "message", user: "U0ALICE0001", text: "reply", ts: "1800000201.000100", thread_ts: OTHER_ROOT }] };
+    });
+    const { client } = await started(slack);
+    await client.threads.watch({ channel: CH, threadTs: ROOT });
+    await client.threads.watch({ channel: CH, threadTs: OTHER_ROOT });
+    deleted = true;
+    const seen: Array<{ ts: string; delivery: string }> = [];
+    const gaps: ConnectionGapEvent[] = [];
+    const ready: ConnectionReadyEvent[] = [];
+    client.on("message.created", (e) => void seen.push({ ts: e.ts, delivery: e.delivery }));
+    client.on("connection.gap", (e) => void gaps.push(e));
+    client.on("connection.ready", (e) => void ready.push(e));
+    const before = slack.callsTo("conversations.replies").length;
+    await coldReconnect(client, slack);
+    await until(() => ready.length === 1 && seen.length === 1);
+    expect(slack.callsTo("conversations.replies").slice(before).map((c) => c.fields.ts)).toEqual([ROOT, OTHER_ROOT]);
+    expect(seen).toEqual([{ ts: "1800000201.000100", delivery: "backfill" }]);
+    expect(gaps).toHaveLength(1);
+    expect(gaps[0]).toMatchObject({ recovered: true, recoveredCount: 1, threadsRecovered: [{ channel: CH, threadTs: OTHER_ROOT }], unrecovered: [] });
+    expect(ready[0]!.degraded).toBe(false);
+
+    // Only recovery tolerates it.
+    expect(await client.threads.watch({ channel: CH, threadTs: ROOT })).toEqual({ recovered: 0, complete: false });
+    await expect(client.threads.getContext({ channel: CH, threadTs: ROOT })).rejects.toMatchObject({ rawSlackError: "thread_not_found" });
   });
 
   it("fetches the thread when message_replied announces a reply that never arrives", async () => {
