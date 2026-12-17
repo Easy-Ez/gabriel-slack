@@ -312,7 +312,9 @@ it is self-declared by the sender, so treat it as a display hint, never as proof
 * **De-duplication** by `event_id`.
 * **Recovery**: after a cold reconnect, or a restart with a persistent store, missed channel
   messages and watched-thread replies are delivered as `delivery="backfill"` before newer realtime
-  messages, followed by a `connection.gap` report.
+  messages, followed by a `connection.gap` report. `recovered=False` lists in `unrecovered` exactly
+  which ranges could not be fetched. A thread that was deleted as a whole has nothing to recover and
+  is not listed.
 * **Extra threads on a cold start**: replies in old threads you never took part in are invisible to
   recovery, and Slack cannot list which old threads got new replies. Return the ones your
   application knows about from `RecoveryOptions.extra_threads` (sync or async, called once per

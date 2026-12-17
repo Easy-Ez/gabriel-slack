@@ -6,6 +6,14 @@ All notable changes to the Python SDK are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Recovery no longer reports a thread that was deleted as a whole (root and every reply) as a failure
+  (spec §10). Slack answers `thread_not_found` for it; there is nothing to recover, so a watched
+  thread or one from `RecoveryOptions.extra_threads` is left out of `connection.gap.unrecovered`, and
+  `connection.ready` is no longer `degraded` because of it. Replies read before the error are still
+  delivered. Other errors are reported as before, and `threads.get_context()` and `threads.watch()`
+  behave as before.
+
 ## [0.13.0] - 2026-12-16
 
 ### Added

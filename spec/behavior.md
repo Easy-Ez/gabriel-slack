@@ -488,6 +488,14 @@ the share message's `client_msg_id` (§8).
 * Fast reconnect: become ready immediately, then reconcile once after **2 s** the same way.
 * The application may name extra threads to read once during a blocking recovery (§10.3).
 * `connection.gap.recovered === false` lists every unrecovered range with a reason.
+* A thread that no longer exists has nothing to recover. Slack answers `thread_not_found` once the
+  root and every reply are deleted (while replies remain, the root is returned as a tombstone and
+  the thread reads normally). When recovery reads a watched or extra thread (§10.3) and gets
+  `thread_not_found`, the thread is **not** listed in `unrecovered` and does not affect `recovered`
+  or `connection.ready.degraded`. Replies read from earlier pages are delivered as usual; without
+  any, the thread is not in `threadsRecovered` either. Every other error is a failed read. This
+  applies to recovery only: direct reads (`threads.getContext`, …) still fail with the error, and
+  `threads.watch()` still resolves with `complete: false`.
 
 ### 10.1 Watched threads
 
@@ -588,7 +596,8 @@ list (or a promise of one) of `{ channel, threadTs, after }`:
   nothing about them is persisted.
 * `connection.gap` includes them: a thread with replies is listed in `threadsRecovered`, a failed
   read in `unrecovered` (`channel`, `threadTs`, `fromTs = after`, `reason`), and their replies count
-  towards `recoveredCount`. A gap that is only truncated is still reported.
+  towards `recoveredCount`. A thread deleted as a whole (`thread_not_found`) is not a failed read
+  (§10). A gap that is only truncated is still reported.
 
 ## 11. Sandbox
 

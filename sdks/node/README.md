@@ -350,7 +350,8 @@ the same block: treat it as a display hint, never as proof of who wrote a messag
   or a restart with a persistent store, missed channel messages and replies in watched threads
   (threads you posted in or subscribed to) are fetched and delivered as `delivery: "backfill"` before
   newer realtime messages, followed by a `connection.gap` report. `recovered: false` lists exactly
-  which ranges could not be fetched.
+  which ranges could not be fetched. A thread that was deleted as a whole has nothing to recover and
+  is not listed.
 * **Extra threads on a cold start**: replies in old threads you never took part in are invisible to
   recovery (not in channel history, not watched), and Slack cannot list which old threads got new
   replies. If your application knows (e.g. from its own records), return them from

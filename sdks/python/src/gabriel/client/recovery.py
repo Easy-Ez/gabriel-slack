@@ -416,6 +416,8 @@ class ThreadFetchResult:
 
     frames: list[RawWsFrame]
     failure: Literal["page_limit", "rate_limited", "api_error"] | None = None
+    #: The failure is ``thread_not_found``: the root and every reply are deleted.
+    thread_not_found: bool = False
 
 
 async def fetch_thread_replies(core: GabrielCore, t: ThreadWatermark, max_pages: int) -> ThreadFetchResult:
@@ -452,7 +454,19 @@ async def fetch_thread_replies(core: GabrielCore, t: ThreadWatermark, max_pages:
             if not cursor:
                 return ThreadFetchResult(frames)
     except Exception as err:
-        return ThreadFetchResult(frames, _reason_of(err))
+        return ThreadFetchResult(
+            frames, _reason_of(err), thread_not_found=getattr(err, "raw_slack_error", None) == "thread_not_found"
+        )
+
+
+async def _recover_thread_replies(core: GabrielCore, t: ThreadWatermark, max_pages: int) -> ThreadFetchResult:
+    """``fetch_thread_replies`` for gap recovery.
+
+    A thread deleted as a whole has nothing (more) to recover, so it is not a failure
+    (spec/behavior.md §10). Replies read before the error are kept.
+    """
+    res = await fetch_thread_replies(core, t, max_pages)
+    return ThreadFetchResult(res.frames) if res.thread_not_found else res
 
 
 async def recover_gap(
@@ -526,7 +540,7 @@ async def recover_gap(
             gap.unrecovered.append(GapRange(channel=channel, from_ts=wm, reason=_reason_of(err)))
 
     for t in marks.thread_watermarks():
-        res = await fetch_thread_replies(core, t, max_pages_per_channel)
+        res = await _recover_thread_replies(core, t, max_pages_per_channel)
         frames.extend(res.frames)
         if res.frames and res.failure in (None, "page_limit"):
             gap.threads_recovered.append(GapThread(channel=t.channel, thread_ts=t.thread_ts))
@@ -544,7 +558,7 @@ async def recover_gap(
 
     async def fetch_extra(et: ExtraThread) -> ThreadFetchResult:
         async with sem:
-            return await fetch_thread_replies(
+            return await _recover_thread_replies(
                 core, ThreadWatermark(et.channel, et.thread_ts, et.after), max_pages_per_channel
             )
 

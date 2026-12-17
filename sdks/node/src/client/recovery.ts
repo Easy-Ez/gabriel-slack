@@ -282,6 +282,8 @@ export interface ThreadFetchResult {
   frames: RawWsFrame[];
   /** Why the fetch stopped early; frames fetched before that are still returned. */
   failure?: "page_limit" | "rate_limited" | "api_error";
+  /** The failure is `thread_not_found`: the root and every reply are deleted. */
+  threadNotFound?: boolean;
 }
 
 const reasonOf = (err: unknown) => ((err as { code?: string }).code === "RATE_LIMITED" ? "rate_limited" : "api_error") as "rate_limited" | "api_error";
@@ -312,8 +314,17 @@ export async function fetchThreadReplies(
     } while (cursor);
     return { frames };
   } catch (err) {
-    return { frames, failure: reasonOf(err) };
+    return { frames, failure: reasonOf(err), threadNotFound: (err as { rawSlackError?: string }).rawSlackError === "thread_not_found" };
   }
+}
+
+/**
+ * `fetchThreadReplies` for gap recovery: a thread deleted as a whole has nothing (more) to recover,
+ * so it is not a failure (spec/behavior.md §10). Replies read before the error are kept.
+ */
+async function recoverThreadReplies(...args: Parameters<typeof fetchThreadReplies>): Promise<ThreadFetchResult> {
+  const res = await fetchThreadReplies(...args);
+  return res.threadNotFound ? { frames: res.frames } : res;
 }
 
 export interface RecoveryResult {
@@ -456,7 +467,7 @@ export async function recoverGap(
   }
 
   for (const t of marks.threadWatermarks()) {
-    const res = await fetchThreadReplies(core, t, opts.maxPagesPerChannel);
+    const res = await recoverThreadReplies(core, t, opts.maxPagesPerChannel);
     frames.push(...res.frames);
     if (res.frames.length > 0 && (!res.failure || res.failure === "page_limit")) gap.threadsRecovered.push({ channel: t.channel, threadTs: t.threadTs });
     if (res.failure) {
@@ -470,7 +481,7 @@ export async function recoverGap(
   if (extra.truncated) gap.truncated = true;
   const have = new Set(frames.map((f) => `${String(f.channel)}:${String(f.ts)}`));
   const results = await mapLimit(extra.threads, EXTRA_THREAD_CONCURRENCY, (t) =>
-    fetchThreadReplies(core, { channel: t.channel, threadTs: t.threadTs, wm: t.after }, opts.maxPagesPerChannel),
+    recoverThreadReplies(core, { channel: t.channel, threadTs: t.threadTs, wm: t.after }, opts.maxPagesPerChannel),
   );
   extra.threads.forEach((t, i) => {
     const res = results[i]!;

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { ExtraThread, ExtraThreadsContext, GabrielClient } from "../src/index.js";
-import type { ConnectionGapEvent } from "../src/events/types.js";
+import type { ConnectionGapEvent, ConnectionReadyEvent } from "../src/events/types.js";
 import { MemoryStateStore } from "../src/state/store.js";
 import { FakeSlack, TEAM, makeClient, messageFrame, tick, until } from "./harness.js";
 
@@ -31,11 +31,13 @@ function newClient(slack: FakeSlack, extra: Parameters<typeof makeClient>[1] = {
  * Threads whose replies honour `oldest` / `inclusive=false`; `fail` makes a thread answer an error.
  * The error is not retryable, so a failure is reported at once: a transient one (`internal_error`)
  * would be retried with jittered backoff for up to ~3.5 s, longer than `until()` waits.
+ * `deleted` threads are gone as a whole (root and every reply), which Slack answers `thread_not_found`.
  */
-function serveThreads(slack: FakeSlack, threads: Record<string, string[]>, fail: Set<string> = new Set()): void {
+function serveThreads(slack: FakeSlack, threads: Record<string, string[]>, fail: Set<string> = new Set(), deleted: Set<string> = new Set()): void {
   slack.on("conversations.replies", (f) => {
     const root = String(f.ts);
-    if (fail.has(root)) return { ok: false, error: "thread_not_found" };
+    if (fail.has(root)) return { ok: false, error: "channel_not_found" };
+    if (deleted.has(root)) return { ok: false, error: "thread_not_found" };
     const replies = threads[root] ?? [];
     const newer = replies.filter((ts) => !f.oldest || Number(ts) > Number(f.oldest));
     return {
@@ -237,6 +239,51 @@ describe("recovery.extraThreads", () => {
       ],
       unrecovered: [{ channel: CH, threadTs: OLD2, fromTs: "1800000250.000100", reason: "api_error" }],
     });
+  });
+
+  it("does not count a thread deleted as a whole as unrecovered", async () => {
+    const slack = fakeSlack();
+    serveThreads(slack, { [OLD2]: ["1800000201.000100"] }, new Set(), new Set([OLD]));
+    const { client, created, gaps } = await withWatermark(slack, {
+      recovery: {
+        extraThreads: () => [
+          { channel: CH, threadTs: OLD, after: OLD },
+          { channel: CH, threadTs: OLD2, after: OLD2 },
+        ],
+      },
+    });
+    const ready: ConnectionReadyEvent[] = [];
+    client.on("connection.ready", (e) => void ready.push(e));
+    await coldReconnect(client, slack);
+    await until(() => ready.length === 1 && created.length === 1);
+    expect(slack.callsTo("conversations.replies").map((c) => c.fields.ts)).toEqual([OLD, OLD2]);
+    expect(created).toEqual([{ ts: "1800000201.000100", delivery: "backfill", threadRoot: OLD2 }]);
+    expect(gaps).toHaveLength(1);
+    expect(gaps[0]).toMatchObject({ recovered: true, recoveredCount: 1, truncated: false, threadsRecovered: [{ channel: CH, threadTs: OLD2 }], unrecovered: [] });
+    expect(ready[0]!.degraded).toBe(false);
+  });
+
+  it("delivers the replies read before the thread was deleted as a whole", async () => {
+    const slack = fakeSlack();
+    slack.on("conversations.replies", (f) =>
+      f.cursor
+        ? { ok: false, error: "thread_not_found" }
+        : {
+            ok: true,
+            has_more: true,
+            response_metadata: { next_cursor: "page2" },
+            messages: [{ type: "message", user: "U0ALICE0001", text: "reply", ts: "1800000101.000100", thread_ts: OLD }],
+          },
+    );
+    const { client, created, gaps } = await withWatermark(slack, { recovery: { extraThreads: () => [{ channel: CH, threadTs: OLD, after: OLD }] } });
+    const ready: ConnectionReadyEvent[] = [];
+    client.on("connection.ready", (e) => void ready.push(e));
+    await coldReconnect(client, slack);
+    await until(() => ready.length === 1 && created.length === 1);
+    expect(slack.callsTo("conversations.replies")).toHaveLength(2);
+    expect(created.map((c) => c.ts)).toEqual(["1800000101.000100"]);
+    expect(gaps[0]).toMatchObject({ recovered: true, recoveredCount: 1, threadsRecovered: [{ channel: CH, threadTs: OLD }], unrecovered: [] });
+    expect(ready[0]!.degraded).toBe(false);
   });
 
   it("drops invalid entries and cuts the list at maxExtraThreads", async () => {
