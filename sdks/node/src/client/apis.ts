@@ -1368,8 +1368,8 @@ const MESSAGES_LIST_MAX_MESSAGES = 50;
 /** `messages.list` rejects more channels per call with `too_many_channels`. */
 const MESSAGES_LIST_MAX_CHANNELS = 20;
 
-/** `messages.list`: full messages for (channel, ts) pairs, keyed by channel then ts. */
-async function fetchMessages(core: GabrielCore, h: Hydrator, wanted: Map<string, string[]>): Promise<Map<string, Map<string, HistoryMessage>>> {
+/** Splits (channel → timestamps) into `messages.list` calls: ≤ 50 messages and ≤ 20 channels each. */
+export function batchMessageIds(wanted: Map<string, string[]>): Array<Map<string, string[]>> {
   const batches: Array<Map<string, string[]>> = [];
   let size = 0;
   for (const [channel, tss] of wanted) {
@@ -1383,8 +1383,13 @@ async function fetchMessages(core: GabrielCore, h: Hydrator, wanted: Map<string,
       size++;
     }
   }
+  return batches;
+}
+
+/** `messages.list`: full messages for (channel, ts) pairs, keyed by channel then ts. */
+async function fetchMessages(core: GabrielCore, h: Hydrator, wanted: Map<string, string[]>): Promise<Map<string, Map<string, HistoryMessage>>> {
   const out = new Map<string, Map<string, HistoryMessage>>();
-  for (const ids of batches) {
+  for (const ids of batchMessageIds(wanted)) {
     const res = await core.callWebApi<{ messages_data?: Record<string, { messages?: Obj[] }> }>(
       "messages.list",
       { message_ids: [...ids].map(([channel, timestamps]) => ({ channel, timestamps })), org_wide_aware: true, cached_latest_updates: "{}" },

@@ -118,6 +118,30 @@ async def test_shares_a_429_cool_down_per_method_and_retries(slack: FakeSlack, m
     assert time.monotonic() - started >= 0.9
 
 
+async def test_429_keeps_the_longest_cool_down_of_concurrent_calls(slack: FakeSlack, make_core: MakeCore) -> None:
+    sent: list[float] = []
+
+    async def handler(_f: dict[str, str], n: int) -> Any:
+        sent.append(time.monotonic())
+        await asyncio.sleep(0.05 if n == 1 else 0.01)
+        # The slower call's Retry-After (1 s) arrives after the other's (2 s): it must not shorten it.
+        if n <= 2:
+            return json_response({"ok": False, "error": "ratelimited"}, 429, {"retry-after": "1" if n == 1 else "2"})
+        return {"ok": True, "messages": []}
+
+    slack.on("conversations.history", handler)
+    core = make_core(slack)
+    await core.initialize()
+    started = time.monotonic()
+    res = await asyncio.gather(
+        core.call_web_api("conversations.history", {"channel": "C0GENERAL01"}),
+        core.call_web_api("conversations.history", {"channel": "C0RANDOM001"}),
+    )
+    assert [r["ok"] for r in res] == [True, True]
+    assert len(sent) == 4
+    assert all(at - started >= 1.9 for at in sent[2:])
+
+
 async def test_429_cool_down_is_shared_by_concurrent_callers(slack: FakeSlack, make_core: MakeCore) -> None:
     slack.on(
         "conversations.history",

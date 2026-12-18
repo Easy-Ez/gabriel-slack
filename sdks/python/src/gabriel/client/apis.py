@@ -1264,10 +1264,8 @@ _MESSAGES_LIST_MAX_MESSAGES = 50
 _MESSAGES_LIST_MAX_CHANNELS = 20
 
 
-async def _fetch_messages(
-    core: GabrielCore, h: Hydrator, wanted: dict[str, list[str]]
-) -> dict[str, dict[str, HistoryMessage]]:
-    """``messages.list``: full messages for (channel, ts) pairs, keyed by channel then ts."""
+def batch_message_ids(wanted: dict[str, list[str]]) -> list[dict[str, list[str]]]:
+    """Splits (channel → timestamps) into ``messages.list`` calls: ≤ 50 messages, ≤ 20 channels each."""
     batches: list[dict[str, list[str]]] = []
     size = 0
     for channel, tss in wanted.items():
@@ -1278,8 +1276,15 @@ async def _fetch_messages(
                 size = 0
             batches[-1].setdefault(channel, []).append(ts)
             size += 1
+    return batches
+
+
+async def _fetch_messages(
+    core: GabrielCore, h: Hydrator, wanted: dict[str, list[str]]
+) -> dict[str, dict[str, HistoryMessage]]:
+    """``messages.list``: full messages for (channel, ts) pairs, keyed by channel then ts."""
     out: dict[str, dict[str, HistoryMessage]] = {}
-    for ids in batches:
+    for ids in batch_message_ids(wanted):
         res = await core.call_web_api(
             "messages.list",
             {

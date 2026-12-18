@@ -80,6 +80,25 @@ describe("auth + http", () => {
     expect(Date.now() - started).toBeGreaterThanOrEqual(900);
   });
 
+  it("keeps the longest cool-down when concurrent calls of one method are rate limited", async () => {
+    const slack = new FakeSlack();
+    const sent: number[] = [];
+    slack.on("conversations.history", async (_f, n) => {
+      sent.push(Date.now());
+      await new Promise((r) => setTimeout(r, n === 1 ? 50 : 10));
+      // The slower call's Retry-After (1 s) arrives after the other's (2 s): it must not shorten it.
+      if (n <= 2) return new Response(JSON.stringify({ ok: false, error: "ratelimited" }), { status: 429, headers: { "retry-after": n === 1 ? "1" : "2" } });
+      return { ok: true, messages: [] };
+    });
+    const core = makeCore(slack);
+    await core.initialize();
+    const started = Date.now();
+    const res = await Promise.all([core.callWebApi("conversations.history", { channel: "C0GENERAL01" }), core.callWebApi("conversations.history", { channel: "C0RANDOM001" })]);
+    expect(res.map((r) => r.ok)).toEqual([true, true]);
+    expect(sent).toHaveLength(4);
+    for (const at of sent.slice(2)) expect(at - started).toBeGreaterThanOrEqual(1_900);
+  });
+
   it("lists every failed attempt once retries are exhausted", async () => {
     const slack = new FakeSlack();
     slack.on("conversations.history", () => new Response("oops", { status: 503 }));

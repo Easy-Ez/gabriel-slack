@@ -6,6 +6,35 @@ All notable changes to the Python SDK are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `RecoveryOptions.max_concurrent_reads` (default 3, integers 1–16; spec §10): every read of a blocking or
+  reconciling recovery — channel history, watched threads, extra threads — now shares one pool of
+  this many requests in flight, instead of reading channels and watched threads one at a time and
+  extra threads 3 at a time. Pages of one channel or thread are still read in order. Delivery order,
+  de-duplication and `connection.gap` (`channels_recovered`, `threads_recovered`, `unrecovered`,
+  `truncated`) are the same as before whatever the value. Raise it when a cold start with many
+  channels or threads takes long; higher values reach Slack's rate limits sooner (they are waited
+  out and retried).
+- `RecoveryOptions.watched_threads_max_age` (seconds, default `None`; spec §10.1): threads you posted in or
+  subscribed to leave the recovery list once they have had no activity (a write or subscription
+  through this client, or a reply received) for that long, and their stored watermark is deleted.
+  Without it the list keeps growing to `watched_threads_limit` (100) and every thread on it is read on
+  each cold start. The stored list now records each thread's last activity; lists stored by earlier
+  versions are read as active from the moment they are loaded.
+
+### Changed
+- Before reading watched and extra threads, recovery reads their roots with `messages.list` (one call
+  per 50 threads) and skips the threads whose `latest_reply` is not newer than the watermark (spec
+  §10). Threads without that information, or all threads if the call fails, are read as before.
+  The set of recovered messages does not change; a cold start whose threads had no new replies sends
+  far fewer `conversations.replies` requests.
+
+### Fixed
+- When several requests to one Web API method are rate limited at the same time, the shared
+  cool-down now ends with the latest `Retry-After` instead of the last one received, and requests
+  waiting for it check again when they wake (spec §4), so they no longer spend retries by resuming
+  early.
+
 ## [0.13.1] - 2026-12-17
 
 ### Fixed

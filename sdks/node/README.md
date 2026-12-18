@@ -351,12 +351,16 @@ the same block: treat it as a display hint, never as proof of who wrote a messag
   (threads you posted in or subscribed to) are fetched and delivered as `delivery: "backfill"` before
   newer realtime messages, followed by a `connection.gap` report. `recovered: false` lists exactly
   which ranges could not be fetched. A thread that was deleted as a whole has nothing to recover and
-  is not listed.
+  is not listed. Reads run `recovery.maxConcurrentReads` at a time (default 3, 1–16) across
+  channels and threads; a thread whose root (`messages.list`) shows no reply newer than its
+  watermark is not read. `recovery.watchedThreadsMaxAgeMs` (default none) drops threads you posted
+  in or subscribed to once they have been idle that long, so the list stops growing towards
+  `watchedThreadsLimit` with threads that went quiet.
 * **Extra threads on a cold start**: replies in old threads you never took part in are invisible to
   recovery (not in channel history, not watched), and Slack cannot list which old threads got new
   replies. If your application knows (e.g. from its own records), return them from
   `recovery.extraThreads`. It is called once per blocking recovery (`cold_resync` / `overflow`,
-  never on a fast reconnect); each thread is read once (`conversations.replies`, at most 3 at a time)
+  never on a fast reconnect); each thread is read once (`conversations.replies`, in the same read pool)
   and its replies after `after` join the backfill, in timestamp order, before `connection.ready`.
   The threads are not watched, no watermark is stored for them and nothing is written to Slack.
   Watched threads are skipped, invalid entries dropped, more than `recovery.maxExtraThreads`
@@ -448,9 +452,10 @@ new GabrielClient({
   chat: { globalSendConcurrency: 4, itemDeadlineMs: 75_000, streamUpdatesPerSecond: 2,
           streamMinIntervalMs: 500, interruptedNotice: "\n\n_(interrupted)_" },
   attribution: { icon: ":robot_face:", name: "Paimon", role: "Assistant", review: "unconfirmed" },  // off by default
-  recovery: { maxPagesPerChannel: 10, watchedThreadsLimit: 100, maxExplicitThreadWatches: 500,
-              threadReplyGraceMs: 2_000, resyncBufferLimit: 10_000,
-              extraThreads: undefined, maxExtraThreads: 200, extraThreadsTimeoutMs: 5_000 },
+  recovery: { maxPagesPerChannel: 10, watchedThreadsLimit: 100, watchedThreadsMaxAgeMs: undefined,
+              maxExplicitThreadWatches: 500, threadReplyGraceMs: 2_000, resyncBufferLimit: 10_000,
+              extraThreads: undefined, maxExtraThreads: 200, extraThreadsTimeoutMs: 5_000,
+              maxConcurrentReads: 3 },
   stateStore: new FileStateStore({ dir: "/var/lib/my-agent/gabriel" }),
   logger: consoleLogger("info"),        // any pino-style { debug, info, warn, error }(obj, msg)
   metrics: { increment(name, labels) {}, observe(name, value, labels) {} },
