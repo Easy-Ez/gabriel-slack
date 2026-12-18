@@ -6,6 +6,8 @@ All notable changes to `gabriel-slack` are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-18
+
 ### Added
 - `recovery.maxConcurrentReads` (default 3, integers 1–16; spec §10): every read of a blocking or
   reconciling recovery — channel history, watched threads, extra threads — now shares one pool of

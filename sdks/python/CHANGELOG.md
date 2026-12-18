@@ -6,6 +6,8 @@ All notable changes to the Python SDK are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-18
+
 ### Added
 - `RecoveryOptions.max_concurrent_reads` (default 3, integers 1–16; spec §10): every read of a blocking or
   reconciling recovery — channel history, watched threads, extra threads — now shares one pool of
