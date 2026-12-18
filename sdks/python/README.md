@@ -314,12 +314,15 @@ it is self-declared by the sender, so treat it as a display hint, never as proof
   messages and watched-thread replies are delivered as `delivery="backfill"` before newer realtime
   messages, followed by a `connection.gap` report. `recovered=False` lists in `unrecovered` exactly
   which ranges could not be fetched. A thread that was deleted as a whole has nothing to recover and
-  is not listed.
+  is not listed. Reads run `RecoveryOptions.max_concurrent_reads` at a time (default 3, 1–16)
+  across channels and threads; a thread whose root (`messages.list`) shows no reply newer than its
+  watermark is not read. `watched_threads_max_age` (seconds, default none) drops threads you posted
+  in or subscribed to once they have been idle that long.
 * **Extra threads on a cold start**: replies in old threads you never took part in are invisible to
   recovery, and Slack cannot list which old threads got new replies. Return the ones your
   application knows about from `RecoveryOptions.extra_threads` (sync or async, called once per
   `cold_resync` / `overflow` recovery, never on a fast reconnect). Each thread is read once
-  (`conversations.replies`, at most 3 at a time); replies after `after` join the backfill in
+  (`conversations.replies`, in the same read pool); replies after `after` join the backfill in
   timestamp order before `connection.ready`. Not watched, no watermark stored, nothing written to
   Slack. Watched threads are skipped, invalid entries dropped, more than `max_extra_threads`
   (default 200) cut off with `connection.gap.truncated`; a callback that raises or takes longer than
@@ -403,9 +406,10 @@ GabrielClient(
     chat=ChatSchedulerOptions(global_send_concurrency=4, item_deadline=75.0, stream_updates_per_second=2,
                               stream_min_interval=0.5, interrupted_notice="\n\n_(interrupted)_"),
     attribution={"name": "Paimon", "role": "Assistant"},   # default: None (no attribution line)
-    recovery=RecoveryOptions(max_pages_per_channel=10, watched_threads_limit=100, max_explicit_thread_watches=500,
-                             thread_reply_grace=2.0, resync_buffer_limit=10_000,
-                             extra_threads=None, max_extra_threads=200, extra_threads_timeout=5.0),
+    recovery=RecoveryOptions(max_pages_per_channel=10, watched_threads_limit=100, watched_threads_max_age=None,
+                             max_explicit_thread_watches=500, thread_reply_grace=2.0, resync_buffer_limit=10_000,
+                             extra_threads=None, max_extra_threads=200, extra_threads_timeout=5.0,
+                             max_concurrent_reads=3),
     state_store=FileStateStore("/var/lib/my-agent/gabriel"),
     logger=console_logger("info"),       # default: stdlib logging, logger name "gabriel"
     metrics=my_metrics,                  # increment(name, labels) / observe(name, value, labels)

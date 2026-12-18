@@ -425,7 +425,7 @@ class HttpEngine:
                 except ValueError:
                     header = 5.0
                 retry_after = max(1.0, header)
-                self._cooldown_until[bucket] = self._now() + retry_after
+                self._extend_cooldown(bucket, retry_after)
                 record("rate_limited", started, f"retry-after {retry_after:g}s")
                 self._metrics.increment("rate_limited_429_total", {"method": label})
                 self._logger.warn({"method": label, "retryAfterMs": int(retry_after * 1000)}, "rate limited")
@@ -482,7 +482,7 @@ class HttpEngine:
                     )
                     continue
                 if slack_error in ("ratelimited", "rate_limited") and attempt < self._max_retries:
-                    self._cooldown_until[bucket] = self._now() + 5.0
+                    self._extend_cooldown(bucket, 5.0)
                     record("rate_limited", started, slack_error)
                     attempt += 1
                     continue
@@ -502,12 +502,21 @@ class HttpEngine:
                 raise GabrielError("SLACK_API_ERROR", f"{label}: HTTP {resp.status_code}")
             return body
 
+    def _extend_cooldown(self, bucket: str, seconds: float) -> None:
+        """Concurrent 429s of one method: the cool-down ends with the latest ``Retry-After``, never earlier."""
+        until = self._now() + seconds
+        current = self._cooldown_until.get(bucket)
+        if current is None or until > current:
+            self._cooldown_until[bucket] = until
+
     async def _wait_cooldown(self, bucket: str, signal: AbortSignal | None) -> None:
-        until = self._cooldown_until.get(bucket)
-        if until is None:
-            return
-        wait = until - self._now()
-        if wait <= 0:
-            self._cooldown_until.pop(bucket, None)
-            return
-        await sleep(wait, signal)
+        """Waits until the method's cool-down is over, including extensions made while waiting."""
+        while True:
+            until = self._cooldown_until.get(bucket)
+            if until is None:
+                return
+            wait = until - self._now()
+            if wait <= 0:
+                self._cooldown_until.pop(bucket, None)
+                return
+            await sleep(wait, signal)

@@ -33,7 +33,7 @@ import { Hydrator, type HydrationResult } from "./hydrator.js";
 import { attachLLMContext } from "./llm-context.js";
 import { LoopBreaker, SelfRegistry } from "./origin.js";
 import { PresenceApi } from "./presence.js";
-import { WatermarkTracker, fetchThreadReplies, recoverGap, selectExtraThreads, type ExtraThread } from "./recovery.js";
+import { WatermarkTracker, fetchThreadReplies, normalizeRecoveryConcurrency, recoverGap, selectExtraThreads, type ExtraThread } from "./recovery.js";
 import { ScopedClient, type ScopePolicy } from "./scope.js";
 import type { StreamController } from "./stream.js";
 import { UnreadCursorGuard } from "./unread.js";
@@ -77,6 +77,15 @@ export interface RecoveryOptions {
   maxPagesPerChannel?: number;
   /** Threads written in or subscribed to whose replies are recovered directly (LRU, default 100). */
   watchedThreadsLimit?: number;
+  /**
+   * Time limit of the activity list (threads written in or subscribed to), in ms. A thread whose
+   * last activity (a write or subscription through this client, or a reply received) is older
+   * leaves the list: it is no longer read by recovery and its stored watermark is deleted. Lists
+   * stored by earlier versions carry no time; their threads count as active when loaded.
+   * Default: none (the list is only bounded by `watchedThreadsLimit`); `0`, negative or
+   * non-finite values also mean none. Threads watched with `threads.watch()` never expire.
+   */
+  watchedThreadsMaxAgeMs?: number;
   /** Threads that can be watched with `threads.watch()` at once (default 500); never evicted. */
   maxExplicitThreadWatches?: number;
   /**
@@ -99,6 +108,15 @@ export interface RecoveryOptions {
   maxExtraThreads?: number;
   /** Time `extraThreads` may take before it counts as an empty list (default 5000ms). */
   extraThreadsTimeoutMs?: number;
+  /**
+   * Read requests a blocking or reconciling recovery keeps in flight at once (default 3): channel
+   * history, watched threads, extra threads and the thread-root check share this pool. Pages of
+   * one channel or thread are still read one after another. Integers from 1 to 16; fractions are
+   * rounded down, values outside the range are clamped, non-numbers mean the default. Higher
+   * values finish sooner but reach Slack's per-method rate limits sooner; 429 answers are waited
+   * out and retried (spec/behavior.md §4).
+   */
+  maxConcurrentReads?: number;
 }
 
 export interface ExtraThreadsContext {
@@ -210,6 +228,7 @@ export class GabrielClient {
     threadReplyGraceMs: number;
     maxExtraThreads: number;
     extraThreadsTimeoutMs: number;
+    maxConcurrentReads: number;
   };
   private readonly extraThreads: RecoveryOptions["extraThreads"];
   private inflightEvents = 0;
@@ -283,6 +302,7 @@ export class GabrielClient {
       threadReplyGraceMs: options.recovery?.threadReplyGraceMs ?? 2_000,
       maxExtraThreads: options.recovery?.maxExtraThreads ?? 200,
       extraThreadsTimeoutMs: options.recovery?.extraThreadsTimeoutMs ?? 5_000,
+      maxConcurrentReads: normalizeRecoveryConcurrency(options.recovery?.maxConcurrentReads),
     };
     this.extraThreads = options.recovery?.extraThreads;
     this.preloadUsergroups = options.hydration?.preloadUsergroups ?? true;
@@ -300,6 +320,7 @@ export class GabrielClient {
       options.recovery?.watchedThreadsLimit ?? 100,
       this.logger,
       options.recovery?.maxExplicitThreadWatches ?? 500,
+      options.recovery?.watchedThreadsMaxAgeMs !== undefined ? { watchedThreadsMaxAgeMs: options.recovery.watchedThreadsMaxAgeMs } : {},
     );
     this.unread = new UnreadCursorGuard(this.core, this.registry, this.logger);
     this.chat = new ChatApi(
@@ -1168,9 +1189,12 @@ export class GabrielClient {
   /** Returns true when the gap was fully recovered. */
   private async runRecovery(cause: "fast_reconnect_reconcile" | "cold_resync" | "overflow", blocking: boolean): Promise<boolean> {
     try {
+      // Expired threads leave the activity list first, so an extra thread is not skipped as watched.
+      this.marks.expireThreads();
       const extraThreads = cause === "fast_reconnect_reconcile" ? undefined : await this.resolveExtraThreads(cause);
       const { frames, untracked, gap } = await recoverGap(this.core, this.channels, this.marks, {
         maxPagesPerChannel: this.opts.maxPagesPerChannel,
+        maxConcurrentReads: this.opts.maxConcurrentReads,
         logger: this.logger,
         ...(extraThreads ? { extraThreads } : {}),
       });

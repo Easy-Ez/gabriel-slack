@@ -250,7 +250,7 @@ export class HttpEngine {
 
       if (resp.status === 429) {
         const retryAfterMs = Math.max(1, Number(resp.headers.get("retry-after") ?? "5")) * 1000;
-        this.cooldownUntil.set(bucket, this.now() + retryAfterMs);
+        this.extendCooldown(bucket, retryAfterMs);
         record("rate_limited", started, `retry-after ${retryAfterMs / 1000}s`);
         this.deps.metrics.increment("rate_limited_429_total", { method: label });
         this.deps.logger.warn({ method: label, retryAfterMs }, "rate limited");
@@ -323,7 +323,7 @@ export class HttpEngine {
           continue;
         }
         if ((slackError === "ratelimited" || slackError === "rate_limited") && attempt < this.maxRetries) {
-          this.cooldownUntil.set(bucket, this.now() + 5_000);
+          this.extendCooldown(bucket, 5_000);
           record("rate_limited", started, slackError);
           attempt++;
           continue;
@@ -344,14 +344,24 @@ export class HttpEngine {
     }
   }
 
+  /** Concurrent 429s of one method: the cool-down ends with the latest `Retry-After`, never earlier. */
+  private extendCooldown(bucket: string, ms: number): void {
+    const until = this.now() + ms;
+    const current = this.cooldownUntil.get(bucket);
+    if (current === undefined || until > current) this.cooldownUntil.set(bucket, until);
+  }
+
+  /** Waits until the method's cool-down is over, including extensions made while waiting. */
   private async waitCooldown(bucket: string, signal?: AbortSignal): Promise<void> {
-    const until = this.cooldownUntil.get(bucket);
-    if (until === undefined) return;
-    const wait = until - this.now();
-    if (wait <= 0) {
-      this.cooldownUntil.delete(bucket);
-      return;
+    for (;;) {
+      const until = this.cooldownUntil.get(bucket);
+      if (until === undefined) return;
+      const wait = until - this.now();
+      if (wait <= 0) {
+        this.cooldownUntil.delete(bucket);
+        return;
+      }
+      await sleep(wait, signal);
     }
-    await sleep(wait, signal);
   }
 }

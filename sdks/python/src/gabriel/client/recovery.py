@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import math
+import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -15,6 +17,7 @@ from ..events.types import GapRange, GapThread
 from ..state.store import StateStore
 from ..util.logger import Logger
 from ..util.validate import compare_ts, is_channel_id, is_ts, max_ts
+from .apis import batch_message_ids
 
 if TYPE_CHECKING:
     from ..core.core import GabrielCore
@@ -28,6 +31,35 @@ class _Lane:
     completed: set[str] = field(default_factory=set)
     wm: str | None = None
     dirty: bool = False
+
+
+@dataclass(slots=True)
+class _ActivityThread:
+    channel: str
+    thread_ts: str
+    #: Last activity (write, subscription or reply received), epoch seconds.
+    last_active_at: float
+
+
+#: Default and bounds of ``RecoveryOptions.max_concurrent_reads`` (spec/behavior.md §10).
+DEFAULT_RECOVERY_CONCURRENCY = 3
+MAX_RECOVERY_CONCURRENCY = 16
+
+
+def normalize_recovery_concurrency(value: object) -> int:
+    """``max_concurrent_reads`` → an integer in 1..16; anything that is not a number → 3."""
+    if isinstance(value, bool) or not isinstance(value, int | float) or math.isnan(value):
+        return DEFAULT_RECOVERY_CONCURRENCY
+    if math.isinf(value):
+        return MAX_RECOVERY_CONCURRENCY if value > 0 else 1
+    return min(MAX_RECOVERY_CONCURRENCY, max(1, math.floor(value)))
+
+
+def normalize_max_age(value: object) -> float | None:
+    """``watched_threads_max_age`` → a positive finite age in seconds, or None (no time limit)."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value) if math.isfinite(value) and value > 0 else None
 
 
 @dataclass(slots=True)
@@ -60,15 +92,21 @@ class WatermarkTracker:
         watched_threads_limit: int,
         logger: Logger,
         max_explicit_thread_watches: int = 500,
+        *,
+        watched_threads_max_age: float | None = None,
+        now: Callable[[], float] = time.time,
     ) -> None:
+        self._max_age = normalize_max_age(watched_threads_max_age)
+        self._now = now
         self._store = store
         self._team_id = team_id
         self._watched_threads_limit = watched_threads_limit
         self._max_explicit = max_explicit_thread_watches
         self._logger = logger
         self._lanes: dict[str, _Lane] = {}
-        # Activity list: threads this client wrote in or subscribed to (bounded LRU).
-        self._watched_threads: dict[str, tuple[str, str]] = {}
+        # Activity list: threads this client wrote in or subscribed to (bounded LRU), with the
+        # time of their last activity.
+        self._watched_threads: dict[str, _ActivityThread] = {}
         # Explicit list: local-only ``threads.watch()``; never evicted by the LRU.
         self._explicit_threads: dict[str, tuple[str, str]] = {}
         # Thread watermark keys to delete from the store on the next flush.
@@ -92,6 +130,18 @@ class WatermarkTracker:
     def begin(self, channel: str, ts: str, thread_ts: str | None = None, thread_only: bool = False) -> None:
         for k in self._keys_for(channel, thread_ts, thread_only):
             self._lane(k).inflight.add(ts)
+        if thread_ts:
+            self._note_reply(channel, thread_ts, ts)
+
+    def _note_reply(self, channel: str, thread_ts: str, ts: str) -> None:
+        """A message of an activity-list thread arrived: its last activity becomes the message time."""
+        entry = self._watched_threads.get(f"{channel}:{thread_ts}")
+        if entry is None:
+            return
+        # Slack's clock may run ahead of ours: never later than now.
+        at = min(self._now(), float(ts))
+        if at > entry.last_active_at:
+            entry.last_active_at = at
 
     def complete(self, channel: str, ts: str, thread_ts: str | None = None, thread_only: bool = False) -> None:
         for k in self._keys_for(channel, thread_ts, thread_only):
@@ -145,25 +195,46 @@ class WatermarkTracker:
         return out
 
     def thread_watermarks(self) -> list[ThreadWatermark]:
+        self.expire_threads()
         out: list[ThreadWatermark] = []
         seen: set[str] = set()
-        for threads in (self._explicit_threads, self._watched_threads):
-            for key, (channel, thread_ts) in threads.items():
-                if key in seen:
-                    continue
-                seen.add(key)
-                out.append(ThreadWatermark(channel, thread_ts, self.thread_watermark(channel, thread_ts)))
+        pairs = [
+            *self._explicit_threads.items(),
+            *((k, (t.channel, t.thread_ts)) for k, t in self._watched_threads.items()),
+        ]
+        for key, (channel, thread_ts) in pairs:
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(ThreadWatermark(channel, thread_ts, self.thread_watermark(channel, thread_ts)))
         return out
 
     def thread_watermark(self, channel: str, thread_ts: str) -> str:
         lane = self._lanes.get(f"t:{channel}:{thread_ts}")
         return (lane.wm if lane is not None else None) or thread_ts
 
+    def expire_threads(self) -> None:
+        """Removes activity-list threads idle for longer than ``watched_threads_max_age`` (§10.1).
+
+        Their stored watermark goes too, unless the explicit list holds them.
+        """
+        if self._max_age is None:
+            return
+        cutoff = self._now() - self._max_age
+        expired = [key for key, t in self._watched_threads.items() if t.last_active_at < cutoff]
+        for key in expired:
+            del self._watched_threads[key]
+            self._drop_thread_lane(key)
+        if expired:
+            self._logger.debug({"expired": len(expired)}, "watched threads expired")
+            self._schedule_flush()
+
     def watch_thread(self, channel: str, thread_ts: str) -> None:
         """Adds a thread to the bounded LRU of threads whose replies are recovered directly."""
         key = f"{channel}:{thread_ts}"
         self._watched_threads.pop(key, None)
-        self._watched_threads[key] = (channel, thread_ts)
+        self._watched_threads[key] = _ActivityThread(channel, thread_ts, self._now())
+        self.expire_threads()  # after the refresh: a thread written in again keeps its watermark
         while len(self._watched_threads) > self._watched_threads_limit:
             oldest = next(iter(self._watched_threads))
             del self._watched_threads[oldest]
@@ -240,10 +311,17 @@ class WatermarkTracker:
         raw = await self._store.get(f"gabriel:threads:{self._team_id()}")
         if raw:
             try:
+                loaded_at = self._now()
                 for t in json.loads(raw):
                     channel, thread_ts = t.get("channel"), t.get("threadTs")
-                    if isinstance(channel, str) and is_ts(thread_ts):
-                        self._watched_threads[f"{channel}:{thread_ts}"] = (channel, thread_ts)
+                    if not isinstance(channel, str) or not is_ts(thread_ts):
+                        continue
+                    # Lists written before 0.14 carry no time: count them as active when loaded.
+                    # ``lastActiveAt`` is epoch milliseconds, as written by the Node SDK.
+                    stamp = t.get("lastActiveAt")
+                    valid = isinstance(stamp, int | float) and not isinstance(stamp, bool) and math.isfinite(stamp)
+                    last = min(stamp / 1000, loaded_at) if valid else loaded_at
+                    self._watched_threads[f"{channel}:{thread_ts}"] = _ActivityThread(channel, thread_ts, last)
             except (ValueError, AttributeError, TypeError):
                 self._logger.warn({}, "ignoring corrupt watched-thread list")
         explicit = await self._store.get(f"gabriel:watches:{self._team_id()}")
@@ -293,7 +371,10 @@ class WatermarkTracker:
             lane.dirty = False
             writes.append(self._store.max_merge_ts(f"gabriel:wm:{team}:{k}", lane.wm))
         # Same JSON shape as the Node SDK so a shared state file stays readable by both.
-        threads = [{"channel": c, "threadTs": t} for c, t in self._watched_threads.values()]
+        threads = [
+            {"channel": t.channel, "threadTs": t.thread_ts, "lastActiveAt": math.floor(t.last_active_at * 1000)}
+            for t in self._watched_threads.values()
+        ]
         writes.append(self._store.set(f"gabriel:threads:{team}", json.dumps(threads, separators=(",", ":"))))
         explicit = [{"channel": c, "threadTs": t} for c, t in self._explicit_threads.values()]
         writes.append(self._store.set(f"gabriel:watches:{team}", json.dumps(explicit, separators=(",", ":"))))
@@ -402,8 +483,14 @@ def select_extra_threads(raw: object, marks: WatermarkTracker, limit: int, logge
     return ExtraThreadSelection(threads[:limit], truncated=True)
 
 
-#: Extra threads fetched at once during a recovery.
-_EXTRA_THREAD_CONCURRENCY = 3
+#: Runs a request once a slot is free; at most ``limit`` run at once, started in call order.
+class ReadGate:
+    def __init__(self, limit: int) -> None:
+        self._sem = asyncio.Semaphore(limit)
+
+    async def run(self, fn: Callable[[], Awaitable[Any]]) -> Any:
+        async with self._sem:
+            return await fn()
 
 
 def _reason_of(err: BaseException) -> Literal["rate_limited", "api_error"]:
@@ -420,7 +507,9 @@ class ThreadFetchResult:
     thread_not_found: bool = False
 
 
-async def fetch_thread_replies(core: GabrielCore, t: ThreadWatermark, max_pages: int) -> ThreadFetchResult:
+async def fetch_thread_replies(
+    core: GabrielCore, t: ThreadWatermark, max_pages: int, gate: ReadGate | None = None
+) -> ThreadFetchResult:
     """``conversations.replies(oldest=wm, inclusive=false)``, bounded pages. Never raises."""
     frames: list[RawWsFrame] = []
     cursor: str | None = None
@@ -437,9 +526,10 @@ async def fetch_thread_replies(core: GabrielCore, t: ThreadWatermark, max_pages:
             }
             if cursor:
                 fields["cursor"] = cursor
-            res = await core.call_web_api(
-                "conversations.replies", fields, RequestOpts(reason="history-api/fetchReplies")
+            call = functools.partial(
+                core.call_web_api, "conversations.replies", fields, RequestOpts(reason="history-api/fetchReplies")
             )
+            res = await (gate.run(call) if gate else call())
             pages += 1
             for m in res.get("messages") or []:
                 ts = m.get("ts") if isinstance(m, dict) else None
@@ -459,14 +549,93 @@ async def fetch_thread_replies(core: GabrielCore, t: ThreadWatermark, max_pages:
         )
 
 
-async def _recover_thread_replies(core: GabrielCore, t: ThreadWatermark, max_pages: int) -> ThreadFetchResult:
+async def _recover_thread_replies(
+    core: GabrielCore, t: ThreadWatermark, max_pages: int, gate: ReadGate
+) -> ThreadFetchResult:
     """``fetch_thread_replies`` for gap recovery.
 
     A thread deleted as a whole has nothing (more) to recover, so it is not a failure
     (spec/behavior.md §10). Replies read before the error are kept.
     """
-    res = await fetch_thread_replies(core, t, max_pages)
+    res = await fetch_thread_replies(core, t, max_pages, gate)
     return ThreadFetchResult(res.frames) if res.thread_not_found else res
+
+
+async def _latest_replies(
+    core: GabrielCore, threads: Sequence[tuple[str, str]], gate: ReadGate, logger: Logger
+) -> dict[str, str]:
+    """The newest reply of each thread, read from its root with ``messages.list``.
+
+    Batched (≤ 50 roots, ≤ 20 channels per call). A thread missing from the result (root not
+    returned, no ``latest_reply``, failed call) has no signal and must be read. Never raises.
+    """
+    out: dict[str, str] = {}
+    if not threads:
+        return out
+    wanted: dict[str, list[str]] = {}
+    for channel, thread_ts in threads:
+        wanted.setdefault(channel, []).append(thread_ts)
+
+    async def check(ids: dict[str, list[str]]) -> None:
+        try:
+            call = functools.partial(
+                core.call_web_api,
+                "messages.list",
+                {
+                    "message_ids": [{"channel": c, "timestamps": tss} for c, tss in ids.items()],
+                    "org_wide_aware": True,
+                    "cached_latest_updates": "{}",
+                },
+                RequestOpts(reason="gabriel-gap-recovery"),
+            )
+            res = await gate.run(call)
+            data = res.get("messages_data")
+            for channel, entry in (data if isinstance(data, dict) else {}).items():
+                messages = entry.get("messages") if isinstance(entry, dict) else None
+                for m in messages or []:
+                    if not isinstance(m, dict):
+                        continue
+                    ts, latest = m.get("ts"), m.get("latest_reply")
+                    if is_ts(ts) and m.get("thread_ts") == ts and is_ts(latest):
+                        out[f"{channel}:{ts}"] = latest
+        except Exception as err:
+            logger.warn({"err": str(err)}, "messages.list failed; reading those threads without a latest-reply check")
+
+    await asyncio.gather(*(check(ids) for ids in batch_message_ids(wanted)))
+    return out
+
+
+@dataclass(slots=True)
+class _ChannelRead:
+    frames: list[RawWsFrame]
+    page_limit: bool = False
+    failure: Literal["rate_limited", "api_error"] | None = None
+
+
+async def _read_channel(channels: ChannelsApi, channel: str, wm: str, max_pages: int, gate: ReadGate) -> _ChannelRead:
+    """``conversations.history(oldest=wm)`` of one channel; pages one after another. Never raises."""
+    frames: list[RawWsFrame] = []
+    cursor: str | None = None
+    pages = 0
+    try:
+        while True:
+            call = functools.partial(
+                channels.raw_history, channel, oldest=wm, inclusive=False, limit=100, cursor=cursor
+            )
+            page = await gate.run(call)
+            pages += 1
+            for m in page.messages:
+                ts = m.get("ts")
+                if not isinstance(ts, str) or compare_ts(ts, wm) <= 0:
+                    continue
+                frames.append({**m, "type": "message", "channel": channel})
+            cursor = page.next_cursor if page.has_more else None
+            if cursor and pages >= max_pages:
+                return _ChannelRead(frames, page_limit=True)
+            if not cursor:
+                return _ChannelRead(frames)
+    except Exception as err:
+        return _ChannelRead(frames, failure=_reason_of(err))
 
 
 async def recover_gap(
@@ -477,26 +646,33 @@ async def recover_gap(
     max_pages_per_channel: int,
     logger: Logger,
     extra_threads: ExtraThreadSelection | None = None,
+    max_concurrent_reads: int = DEFAULT_RECOVERY_CONCURRENCY,
 ) -> RecoveryResult:
     """Gap recovery.
 
     ``client.counts`` → per-channel ``conversations.history(oldest=wm)`` paged towards older
     messages, plus direct ``conversations.replies`` for watched threads (plain thread replies
-    never appear in channel history).
+    never appear in channel history) and extra threads. Threads whose root reports no reply newer
+    than the watermark (``messages.list``) are not read. Every read goes through one pool of
+    ``max_concurrent_reads`` slots; results are assembled in the order of a sequential recovery.
     """
     frames: list[RawWsFrame] = []
     untracked: set[int] = set()
     gap = GapSummary()
     wms = marks.channel_watermarks()
-    tracked = bool(wms) or bool(marks.thread_watermarks())
+    watched = marks.thread_watermarks()
+    tracked = bool(wms) or bool(watched)
     extra = extra_threads or ExtraThreadSelection([])
     if not tracked and not extra.threads:
         return RecoveryResult(frames, gap, untracked)
+    gate = ReadGate(normalize_recovery_concurrency(max_concurrent_reads))
 
     latest_by_channel: dict[str, str] = {}
     if tracked:
         try:
-            counts = await core.call_web_api("client.counts", {}, RequestOpts(reason="gabriel-gap-recovery"))
+            counts = await gate.run(
+                functools.partial(core.call_web_api, "client.counts", {}, RequestOpts(reason="gabriel-gap-recovery"))
+            )
             for group in ("channels", "mpims", "ims"):
                 for c in counts.get(group) or []:
                     if isinstance(c, dict) and c.get("id") and is_ts(c.get("latest")):
@@ -505,42 +681,49 @@ async def recover_gap(
             logger.warn({"err": str(err)}, "client.counts failed; probing every tracked channel")
             latest_by_channel = {}
 
+    def needs_read(channel: str, wm: str) -> bool:
+        latest = latest_by_channel.get(channel)
+        return not (latest_by_channel and (latest is None or compare_ts(latest, wm) <= 0))
+
+    to_read = [(channel, wm) for channel, wm in wms.items() if needs_read(channel, wm)]
+    latest_task = asyncio.ensure_future(
+        _latest_replies(
+            core,
+            [(t.channel, t.thread_ts) for t in watched] + [(t.channel, t.thread_ts) for t in extra.threads],
+            gate,
+            logger,
+        )
+    )
+
+    async def read_thread(t: ThreadWatermark) -> ThreadFetchResult:
+        newest = (await latest_task).get(f"{t.channel}:{t.thread_ts}")
+        if newest is not None and compare_ts(newest, t.wm) <= 0:
+            return ThreadFetchResult([])  # nothing newer than the watermark
+        return await _recover_thread_replies(core, t, max_pages_per_channel, gate)
+
+    channel_results, thread_results, extra_results = await asyncio.gather(
+        asyncio.gather(*(_read_channel(channels, c, wm, max_pages_per_channel, gate) for c, wm in to_read)),
+        asyncio.gather(*(read_thread(t) for t in watched)),
+        asyncio.gather(*(read_thread(ThreadWatermark(t.channel, t.thread_ts, t.after)) for t in extra.threads)),
+    )
+
     min_from: str | None = None
     max_to: str | None = None
-
-    for channel, wm in wms.items():
-        latest = latest_by_channel.get(channel)
-        if latest_by_channel and (latest is None or compare_ts(latest, wm) <= 0):
+    for (channel, wm), read in zip(to_read, channel_results, strict=True):
+        for f in read.frames:
+            frames.append(f)
+            max_to = max_ts(max_to, str(f.get("ts")))
+        if read.failure:
+            gap.unrecovered.append(GapRange(channel=channel, from_ts=wm, reason=read.failure))
             continue
-        cursor: str | None = None
-        pages = 0
-        got = 0
-        try:
-            while True:
-                page = await channels.raw_history(channel, oldest=wm, inclusive=False, limit=100, cursor=cursor)
-                pages += 1
-                for m in page.messages:
-                    ts = m.get("ts")
-                    if not isinstance(ts, str) or compare_ts(ts, wm) <= 0:
-                        continue
-                    frames.append({**m, "type": "message", "channel": channel})
-                    got += 1
-                    max_to = max_ts(max_to, ts)
-                cursor = page.next_cursor if page.has_more else None
-                if cursor and pages >= max_pages_per_channel:
-                    gap.truncated = True
-                    gap.unrecovered.append(GapRange(channel=channel, from_ts=wm, reason="page_limit"))
-                    break
-                if not cursor:
-                    break
-            if got > 0:
-                gap.channels_recovered.append(channel)
-            min_from = wm if min_from is None or compare_ts(wm, min_from) < 0 else min_from
-        except Exception as err:
-            gap.unrecovered.append(GapRange(channel=channel, from_ts=wm, reason=_reason_of(err)))
+        if read.page_limit:
+            gap.truncated = True
+            gap.unrecovered.append(GapRange(channel=channel, from_ts=wm, reason="page_limit"))
+        if read.frames:
+            gap.channels_recovered.append(channel)
+        min_from = wm if min_from is None or compare_ts(wm, min_from) < 0 else min_from
 
-    for t in marks.thread_watermarks():
-        res = await _recover_thread_replies(core, t, max_pages_per_channel)
+    for t, res in zip(watched, thread_results, strict=True):
         frames.extend(res.frames)
         if res.frames and res.failure in (None, "page_limit"):
             gap.threads_recovered.append(GapThread(channel=t.channel, thread_ts=t.thread_ts))
@@ -549,21 +732,12 @@ async def recover_gap(
                 gap.truncated = True
             gap.unrecovered.append(GapRange(channel=t.channel, thread_ts=t.thread_ts, from_ts=t.wm, reason=res.failure))
 
-    # Extra threads (read once, not watched): never moving a watermark, so they are fetched after
-    # the tracked ranges and skip replies those ranges already returned (e.g. broadcasts).
+    # Extra threads (read once, not watched) never move a watermark: replies the tracked ranges
+    # already returned (e.g. broadcasts) are skipped, once every tracked read has finished.
     if extra.truncated:
         gap.truncated = True
     have = {f"{f.get('channel')}:{f.get('ts')}" for f in frames}
-    sem = asyncio.Semaphore(_EXTRA_THREAD_CONCURRENCY)
-
-    async def fetch_extra(et: ExtraThread) -> ThreadFetchResult:
-        async with sem:
-            return await _recover_thread_replies(
-                core, ThreadWatermark(et.channel, et.thread_ts, et.after), max_pages_per_channel
-            )
-
-    results = await asyncio.gather(*(fetch_extra(et) for et in extra.threads))
-    for et, res in zip(extra.threads, results, strict=True):
+    for et, res in zip(extra.threads, extra_results, strict=True):
         for f in res.frames:
             key = f"{et.channel}:{f.get('ts')}"
             if key in have:

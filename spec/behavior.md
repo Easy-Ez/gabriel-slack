@@ -99,6 +99,9 @@ answered, or fails, stays an ordinary session that works with `d` alone. SDKs MU
 * EdgeAPI: `POST https://edgeapi.slack.com/cache/{teamId}/{endpoint}`, JSON body including
   `token`. Default timeout **10 s**. Batch lookups carry at most **100** IDs.
 * HTTP 429: honor `Retry-After`; the cool-down is shared by every caller of the same method.
+  Concurrent 429s of one method keep the latest end; a request waiting for the cool-down checks
+  again when it wakes, so requests already in flight and requests still queued resume together
+  and each spends its own retries only on its own answers.
 * Retries for timeouts / 5xx are allowed only for read-only methods, `chat.postMessage`
   with a `client_msg_id`, and overwrite-style or naturally idempotent writes (`chat.update`,
   `reactions.*`, `conversations.mark`, `subscriptions.thread.*`, `conversations.open`). Other
@@ -481,11 +484,27 @@ the share message's `client_msg_id` (§8).
 * Cold reconnect / restart with persisted state: buffer realtime frames, call `client.counts`,
   fetch `conversations.history(oldest = watermark)` for channels whose `latest` is newer
   (bounded pages), fetch `conversations.replies(oldest = threadWatermark)` for watched threads
-  (thread replies never appear in channel history), look up the names of all recovered messages
+  (thread replies never appear in channel history; `client.counts.latest` does not move for them)
+  unless the thread-root check below shows nothing newer, look up the names of all recovered messages
   together (waiting at most **5 s**, independent of the per-event budget), deliver recovered
   messages with `delivery: "backfill"` in timestamp order before the buffered realtime frames, de-duplicate
   by `eventId`, and emit `connection.gap`.
 * Fast reconnect: become ready immediately, then reconcile once after **2 s** the same way.
+* **Read pool.** Every read of one recovery (channel history pages, the thread-root check, watched
+  and extra thread pages) goes through one pool of `maxConcurrentReads` slots (Python
+  `max_concurrent_reads`; default **3**, integers **1–16**: fractions round down, values outside
+  are clamped, non-numbers mean the default). Requests start in the order they were queued; the
+  pages of one channel or thread are read one after another (each needs the previous cursor). The
+  outcome does not depend on the pool size: frames are delivered in timestamp order, and
+  `channelsRecovered`, `threadsRecovered` and `unrecovered` list channels, then watched threads,
+  then extra threads, each in their own order. Rate limits follow §4: a read fails as
+  `rate_limited` only once its retries are used up.
+* **Thread-root check.** Before reading watched and extra threads, the SDK reads their roots with
+  `messages.list` (§10.2 batching: ≤ 50 roots and ≤ 20 channels per call). A thread whose root
+  reports a `latest_reply` not newer than the thread's watermark (`after` for an extra thread) has
+  no reply to recover and is not read; it is not listed in `threadsRecovered` or `unrecovered`.
+  A thread without that signal (root not returned, no `latest_reply`, failed call) is read as
+  before; a failed check is logged at `warn` and never makes the recovery fail.
 * The application may name extra threads to read once during a blocking recovery (§10.3).
 * `connection.gap.recovered === false` lists every unrecovered range with a reason.
 * A thread that no longer exists has nothing to recover. Slack answers `thread_not_found` once the
@@ -504,7 +523,14 @@ watched. Two independent lists feed it; a thread on both is fetched once, with o
 
 * **Activity list** (bounded LRU, `watchedThreadsLimit`, default **100**): threads this client
   wrote in, and threads passed to `threads.subscribe()`. The least recently used thread is evicted
-  when the list is full. `threads.subscribe()` / `unsubscribe()` also **write Slack state**
+  when the list is full. Each thread keeps the time of its last activity: a write or subscription
+  through this client, or a reply received (its `ts`, never later than now; a reply does not change
+  the LRU order). With `watchedThreadsMaxAgeMs` (Python `watched_threads_max_age`, seconds; default
+  none, `0` / negative / non-finite also none) a thread idle for longer leaves the list before the
+  next recovery (and when a thread is added): it is not read, its stored watermark is deleted
+  unless the explicit list holds it, and it can be named as an extra thread again. The list is
+  persisted as `[{ channel, threadTs, lastActiveAt }]` (`lastActiveAt` in epoch ms); entries
+  without `lastActiveAt` (written by earlier versions) count as active when loaded. `threads.subscribe()` / `unsubscribe()` also **write Slack state**
   (`subscriptions.thread.add` / `remove`): they change the user's Threads view and notifications.
 * **Explicit list** (`threads.watch()` / `unwatch()`): local only. Never evicted by the LRU;
   bounded by `maxExplicitThreadWatches` (default **500**). Adding a new thread beyond the bound
@@ -586,12 +612,14 @@ list (or a promise of one) of `{ channel, threadTs, after }`:
   own watermark. Duplicates are merged, keeping the older `after`. More than `maxExtraThreads`
   (default **200**) threads are cut off and `connection.gap.truncated` is set.
 * Each thread is read with `conversations.replies(oldest = after, inclusive = false)`, the same
-  bounded pages as watched threads, at most **3** threads at a time, through the same Web API path
-  (rate limits included). Nothing else is called: no subscription, no mark, no write.
+  bounded pages as watched threads, in the recovery's read pool (§10), through the same Web API path
+  (rate limits included), after the thread-root check (§10). Nothing else is called: no
+  subscription, no mark, no write.
 * Replies with `ts > after` join the recovered batch: one shared name lookup, `delivery:
   "backfill"`, timestamp order with channel history and watched threads, the same `eventId`
   de-duplication, all before `connection.ready`. A reply the tracked ranges already returned
-  (e.g. a broadcast in channel history) is delivered once.
+  (e.g. a broadcast in channel history) is delivered once: extra threads are filtered once every
+  channel and watched-thread read has finished.
 * One-shot: the threads are not added to either list, move **no** watermark (channel or thread) and
   nothing about them is persisted.
 * `connection.gap` includes them: a thread with replies is listed in `threadsRecovered`, a failed

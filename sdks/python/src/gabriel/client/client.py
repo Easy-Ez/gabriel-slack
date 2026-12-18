@@ -83,6 +83,7 @@ from .recovery import (
     ThreadWatermark,
     WatermarkTracker,
     fetch_thread_replies,
+    normalize_recovery_concurrency,
     recover_gap,
     select_extra_threads,
 )
@@ -141,6 +142,13 @@ class RecoveryOptions:
     max_pages_per_channel: int = 10
     #: Threads written in or subscribed to whose replies are recovered directly (LRU, default 100).
     watched_threads_limit: int = 100
+    #: Time limit of the activity list (threads written in or subscribed to), in seconds. A thread
+    #: whose last activity (a write or subscription through this client, or a reply received) is
+    #: older leaves the list: it is no longer read by recovery and its stored watermark is deleted.
+    #: Lists stored by earlier versions carry no time; their threads count as active when loaded.
+    #: Default None (only bounded by ``watched_threads_limit``); 0, negative or non-finite values
+    #: also mean none. Threads watched with ``threads.watch()`` never expire.
+    watched_threads_max_age: float | None = None
     #: Threads that can be watched with ``threads.watch()`` at once (default 500); never evicted.
     max_explicit_thread_watches: int = 500
     #: Seconds a ``message_replied`` of an explicitly watched thread waits for the reply itself to
@@ -162,6 +170,13 @@ class RecoveryOptions:
     max_extra_threads: int = 200
     #: Seconds ``extra_threads`` may take before it counts as an empty list (default 5.0).
     extra_threads_timeout: float = 5.0
+    #: Read requests a blocking or reconciling recovery keeps in flight at once (default 3): channel
+    #: history, watched threads, extra threads and the thread-root check share this pool. Pages of
+    #: one channel or thread are still read one after another. Integers from 1 to 16; fractions are
+    #: rounded down, values outside the range are clamped, non-numbers mean the default. Higher
+    #: values finish sooner but reach Slack's per-method rate limits sooner; 429 answers are waited
+    #: out and retried (spec/behavior.md §4).
+    max_concurrent_reads: int = 3
 
 
 @dataclass(kw_only=True, slots=True)
@@ -477,6 +492,7 @@ class GabrielClient:
         self._extra_threads = r.extra_threads
         self._max_extra_threads = r.max_extra_threads
         self._extra_threads_timeout = r.extra_threads_timeout
+        self._max_concurrent_reads = normalize_recovery_concurrency(r.max_concurrent_reads)
         self._preload_usergroups = h.preload_usergroups
 
         self._executor: KeyedExecutor[_Routed] = KeyedExecutor(
@@ -491,6 +507,7 @@ class GabrielClient:
             r.watched_threads_limit,
             self._logger,
             r.max_explicit_thread_watches,
+            watched_threads_max_age=r.watched_threads_max_age,
         )
         self._unread = UnreadCursorGuard(self.core, self._registry, self._logger)
         self._waits = WaitRegistry()
@@ -1658,12 +1675,15 @@ class GabrielClient:
     ) -> bool:
         """Returns True when the gap was fully recovered."""
         try:
+            # Expired threads leave the activity list first, so an extra thread is not skipped as watched.
+            self._marks.expire_threads()
             extra = None if cause == "fast_reconnect_reconcile" else await self._resolve_extra_threads(cause)
             result = await recover_gap(
                 self.core,
                 self.channels,
                 self._marks,
                 max_pages_per_channel=self._max_pages_per_channel,
+                max_concurrent_reads=self._max_concurrent_reads,
                 logger=self._logger,
                 extra_threads=extra,
             )
