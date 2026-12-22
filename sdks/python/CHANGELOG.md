@@ -6,6 +6,8 @@ All notable changes to the Python SDK are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-22
+
 ### Added
 - `client.usergroups.list()` (also on scoped clients from `client.scope()`; spec §7.3) returns every
   active user group of the workspace as `UsergroupRef` (`id`, `handle`, `name`, `is_member`). Use it
