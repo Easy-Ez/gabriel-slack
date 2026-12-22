@@ -367,6 +367,27 @@ All three calls are read-only.
     equals it, case-insensitively;
   * any other text (a plain name) is not resolved.
 
+### 7.3 User groups
+
+`usergroups.list()` returns every active user group of the workspace as `UsergroupRef`:
+`{ id, handle, name?, isMember? }`. It is read-only. `handle` has no leading `@`; `isMember` is
+absent while the user's membership is unknown (same rule as `includesMe`, §6.4). A message mentions
+a group with `<!subteam^{id}>`; a plain `@handle` is only text and notifies nobody.
+
+* The list comes from Web API `usergroups.list`, the same data the user group preload reads. Once
+  it was read completely, calls are answered from memory without a request. A call made while it is
+  being read waits for that read; concurrent calls share one request. When the preload is off or
+  failed, the first call reads the list.
+* Groups known only from `subteam_*` frames do not count as a complete list.
+* A read that fails fails the call with its error; it is never answered with an empty list, and the
+  next call tries again. The preload stays best effort and never fails `start()`.
+* `subteam_created`, `subteam_updated`, `subteam_members_changed` and `subteam_self_*` frames update
+  the list. What a frame said while the list was being read wins over the response.
+* A disabled group (`date_delete` other than `0`, or gone from a later complete read) and a group
+  without a handle are left out. A known handle still renders mentions in old messages.
+* After a reconnect that is not a fast reconnect, frames may have been missed: the next call reads
+  the list again.
+
 ## 8. Origin and loop protection
 
 * `origin`: `bot` (frame has `bot_id`), `other_user`, `this_client` (written by this SDK
@@ -632,7 +653,7 @@ list (or a promise of one) of `{ channel, threadTs, after }`:
 `scope(policy)` returns a view with the same API where reads are limited to allow-listed
 channels (history, thread context, messages by timestamp, direct conversations, activity
 entries, file downloads, search hits), search can be disabled,
-download size capped, writes limited to an action allow-list and — with
+user groups (§7.3) readable under every policy, download size capped, writes limited to an action allow-list and — with
 `trigger_thread_only` — to the channel and thread of the running handler's trigger, an
 optional disclosure suffix is appended to written content, and an approval hook is consulted
 for every write. Violations fail with `SCOPE_POLICY_VIOLATION` and are logged. Scoped views

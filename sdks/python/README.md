@@ -219,6 +219,7 @@ reaching other handlers. Handlers for one channel run one at a time in arrival o
 | `client.presence` | `watch(user_ids, track_profile_and_dnd=False)` / `watch_profiles(user_ids)` → handle (`await h.unsubscribe()` / `async with`), `get_status(user_id)` |
 | `client.reactions` | `add(channel, ts, emoji)`, `remove` (idempotent) |
 | `client.users` | `resolve(id or ids)` (batched, cached), `get_info(id or ids)` (email, title, timezone, `is_deactivated`, …), `get_profile(id)` (custom fields: team, department, manager), `get_manager(id)`, `get_dnd` |
+| `client.usergroups` | `list()`: active user groups (`id`, `handle`, `name`, `is_member`), served from memory and kept current by events; mention one with `<!subteam^ID>` (a plain `@handle` notifies nobody) |
 | `client.channels` | `resolve`, `get_history`, `iterate_history`, `get_messages(channel, timestamps)`, `list_direct` / `iterate_direct(active_since=…)` (my 1:1 and group DMs with their latest activity) |
 | `client.activity` | `list(types, limit=…, cursor=…, unread_only=…)`, `iterate(types, since=…)`: the Activity feed (mentions, DMs, thread replies, reactions), each entry resolved to its full message |
 

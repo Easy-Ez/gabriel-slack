@@ -36,6 +36,8 @@ export interface UsergroupRecord {
   handle: string;
   name?: string;
   users?: string[];
+  /** Switched off in Slack: not offered any more, but its handle still renders old mentions. */
+  disabled?: boolean;
 }
 
 type Obj = Record<string, unknown>;
@@ -105,6 +107,17 @@ export function toChannelRecord(raw: Obj): ChannelRecord {
   return rec;
 }
 
+/** A user group as `usergroups.list` and the `subteam_*` frames carry it. */
+export function toUsergroupRecord(raw: Obj): UsergroupRecord | undefined {
+  const id = s(raw.id);
+  if (!id) return undefined;
+  const rec: UsergroupRecord = { id, handle: s(raw.handle) ?? "" };
+  if (s(raw.name)) rec.name = s(raw.name)!;
+  if (Array.isArray(raw.users)) rec.users = (raw.users as unknown[]).filter((u): u is string => typeof u === "string");
+  if (typeof raw.date_delete === "number") rec.disabled = raw.date_delete !== 0;
+  return rec;
+}
+
 export function toDndInfo(raw: Obj): DndInfo {
   return {
     enabled: raw.dnd_enabled === true,
@@ -131,6 +144,13 @@ export class Hydrator {
   readonly mySubteams = new Set<string>();
   /** Groups whose membership is known (in `mySubteams` or not). */
   private readonly knownSubteams = new Set<string>();
+  /** The whole list was read and frames have kept it current since. */
+  private usergroupsComplete = false;
+  private usergroupsLoading: Promise<void> | undefined;
+  /** Groups a frame changed while the list was being read: the frame is newer than the response. */
+  private readonly usergroupsTouched = new Set<string>();
+  /** Same, for my membership. */
+  private readonly membershipsTouched = new Set<string>();
   /** message ts → thread root ts (null = not in a thread) */
   private readonly threadRoots = new LruCache<string, string | null>(20_000, 60 * 60_000);
 
@@ -222,12 +242,22 @@ export class Hydrator {
   }
 
   upsertUsergroup(rec: UsergroupRecord): void {
-    const prev = this.usergroups.get(rec.id);
-    this.usergroups.set(rec.id, { ...prev, ...rec });
+    this.usergroupsTouched.add(rec.id);
+    this.usergroups.set(rec.id, { ...this.usergroups.get(rec.id), ...rec });
+  }
+
+  /** Every active group; complete once `loadUsergroups()` resolved. */
+  activeUsergroups(): UsergroupRecord[] {
+    return [...this.usergroups.values()].filter((g) => !g.disabled && g.handle !== "");
   }
 
   /** Records whether I belong to a user group. */
   setSubteamMembership(id: string, isMember: boolean): void {
+    this.membershipsTouched.add(id);
+    this.storeMembership(id, isMember);
+  }
+
+  private storeMembership(id: string, isMember: boolean): void {
     this.knownSubteams.add(id);
     if (isMember) this.mySubteams.add(id);
     else this.mySubteams.delete(id);
@@ -244,19 +274,61 @@ export class Hydrator {
   }
 
   /** Loads usergroup handles and my memberships (best effort). */
-  async preloadUsergroups(selfUserId: string): Promise<void> {
+  async preloadUsergroups(): Promise<void> {
     try {
-      const res = await this.core.callWebApi<{ usergroups?: Obj[] }>("usergroups.list", { include_users: true }, { reason: "gabriel-usergroups" });
-      for (const g of res.usergroups ?? []) {
-        const id = s(g.id);
-        if (!id) continue;
-        const users = Array.isArray(g.users) ? (g.users as unknown[]).filter((u): u is string => typeof u === "string") : undefined;
-        this.upsertUsergroup({ id, handle: s(g.handle) ?? "", ...(s(g.name) ? { name: s(g.name)! } : {}), ...(users ? { users } : {}) });
-        if (users) this.setSubteamMembership(id, users.includes(selfUserId));
-      }
+      await this.loadUsergroups();
     } catch (err) {
       this.logger.warn({ err: String(err) }, "usergroup preload failed; usergroup mentions may be incomplete");
     }
+  }
+
+  /** Reads the whole list unless it is known; concurrent callers share one request. */
+  loadUsergroups(): Promise<void> {
+    if (this.usergroupsComplete) return Promise.resolve();
+    if (this.usergroupsLoading) return this.usergroupsLoading;
+    this.usergroupsTouched.clear();
+    this.membershipsTouched.clear();
+    const load: Promise<void> = this.core
+      .callWebApi<{ usergroups?: Obj[] }>("usergroups.list", { include_users: true }, { reason: "gabriel-usergroups" })
+      .then(
+        (res) => {
+          // Expired while it was read: its callers get the read that replaces it.
+          if (this.usergroupsLoading !== load) return this.loadUsergroups();
+          this.storeUsergroups(res.usergroups ?? []);
+          this.usergroupsComplete = true;
+          this.usergroupsLoading = undefined;
+          return undefined;
+        },
+        (err: unknown) => {
+          if (this.usergroupsLoading === load) this.usergroupsLoading = undefined;
+          throw err;
+        },
+      );
+    this.usergroupsLoading = load;
+    return load;
+  }
+
+  /** Frames may have been missed: the next `loadUsergroups()` reads the list again. */
+  expireUsergroups(): void {
+    this.usergroupsComplete = false;
+    this.usergroupsLoading = undefined;
+  }
+
+  private storeUsergroups(raws: Obj[]): void {
+    const listed = new Set<string>();
+    for (const raw of raws) {
+      const rec = toUsergroupRecord(raw);
+      if (!rec) continue;
+      listed.add(rec.id);
+      const known = this.usergroups.get(rec.id);
+      const touched = this.usergroupsTouched.has(rec.id);
+      this.usergroups.set(
+        rec.id,
+        touched ? { ...rec, ...known, handle: known?.handle || rec.handle } : { ...known, disabled: false, ...rec },
+      );
+      if (rec.users && !this.membershipsTouched.has(rec.id)) this.storeMembership(rec.id, rec.users.includes(this.selfUserId));
+    }
+    for (const rec of this.usergroups.values()) if (!listed.has(rec.id) && !this.usergroupsTouched.has(rec.id)) rec.disabled = true;
   }
 
   /** Thread root of a message ts within a channel (null = not threaded). */

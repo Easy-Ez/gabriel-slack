@@ -1010,6 +1010,33 @@ function userInfo(rec: UserRecord): UserInfo {
   return info;
 }
 
+/** An active user group (`@handle`). A message mentions it with `<!subteam^{id}>`. */
+export interface UsergroupRef {
+  /** `S…` */
+  id: string;
+  /** Without the leading `@`. */
+  handle: string;
+  name?: string;
+  /** Whether I belong to the group. Absent when the membership is unknown. */
+  isMember?: boolean;
+}
+
+export class UsergroupsApi {
+  constructor(private readonly h: Hydrator) {}
+
+  /**
+   * Every active user group. Answered from memory once the list was read (the preload does it at
+   * start) and kept current by events; fails when the list cannot be read.
+   */
+  async list(): Promise<UsergroupRef[]> {
+    await this.h.loadUsergroups();
+    return this.h.activeUsergroups().map((g) => {
+      const isMember = this.h.subteamMembership(g.id);
+      return { id: g.id, handle: g.handle, ...(g.name ? { name: g.name } : {}), ...(isMember !== undefined ? { isMember } : {}) };
+    });
+  }
+}
+
 export class UsersApi {
   private fieldDefs: { at: number; defs: Promise<FieldDef[] | null> } | undefined;
   private readonly profiles = new LruCache<string, Promise<UserProfile>>(2_000, PROFILE_TTL_MS);

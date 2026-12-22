@@ -14,7 +14,7 @@ import type { Logger } from "../util/logger.js";
 import { silentLogger } from "../util/logger.js";
 import { LruCache } from "../util/lru.js";
 import { compareTs, isSubteamId, isTs } from "../util/validate.js";
-import { ActivityApi, ChannelsApi, FilesApi, ReactionsApi, SearchApi, ThreadsApi, UsersApi, type ThreadWatchResult } from "./apis.js";
+import { ActivityApi, ChannelsApi, FilesApi, ReactionsApi, SearchApi, ThreadsApi, UsergroupsApi, UsersApi, type ThreadWatchResult } from "./apis.js";
 import { ChatApi, type ChatSchedulerOptions, type CreateStreamOptions, type SendOptions, type SendResult } from "./chat.js";
 import {
   WaitRegistry,
@@ -29,7 +29,7 @@ import {
   type WaitForReplyOptions,
 } from "./context.js";
 import { KeyedExecutor, type JobHandle } from "./executor.js";
-import { Hydrator, type HydrationResult } from "./hydrator.js";
+import { Hydrator, toUsergroupRecord, type HydrationResult } from "./hydrator.js";
 import { attachLLMContext } from "./llm-context.js";
 import { LoopBreaker, SelfRegistry } from "./origin.js";
 import { PresenceApi } from "./presence.js";
@@ -197,6 +197,7 @@ export class GabrielClient {
   readonly presence: PresenceApi;
   readonly reactions: ReactionsApi;
   readonly users: UsersApi;
+  readonly usergroups: UsergroupsApi;
   readonly channels: ChannelsApi;
   readonly activity: ActivityApi;
 
@@ -358,6 +359,7 @@ export class GabrielClient {
     this.search = new SearchApi(this.core, this.hydrator);
     this.reactions = new ReactionsApi(this.core);
     this.users = new UsersApi(this.hydrator, this.core, this.search);
+    this.usergroups = new UsergroupsApi(this.hydrator);
     this.channels = new ChannelsApi(this.core, this.hydrator);
     this.activity = new ActivityApi(this.core, this.hydrator);
     this.presence = new PresenceApi(this.core, this.hydrator, (evt, lane) => this.emitSynthetic(evt, lane), this.logger);
@@ -403,9 +405,8 @@ export class GabrielClient {
     if (this.started) throw new GabrielError("INVALID_STATE", "client already started");
     this.started = true;
     this.stopping = false;
-    let session;
     try {
-      session = await this.core.initialize();
+      await this.core.initialize();
     } catch (err) {
       this.started = false;
       throw err;
@@ -413,7 +414,7 @@ export class GabrielClient {
     await this.marks.load();
     this.marksLoaded = true;
     if (this.preloadUsergroups) {
-      await withTimeout(this.hydrator.preloadUsergroups(session.userId), 5_000, () => undefined).catch(() => {});
+      await withTimeout(this.hydrator.preloadUsergroups(), 5_000, () => undefined).catch(() => {});
     }
     const ready = new Promise<void>((resolve, reject) => this.readyWaiters.push({ resolve, reject }));
     await this.core.connect();
@@ -466,7 +467,7 @@ export class GabrielClient {
   scope(policy: ScopePolicy): ScopedClient {
     return new ScopedClient(
       policy,
-      { chat: this.chat, threads: this.threads, files: this.files, search: this.search, reactions: this.reactions, users: this.users, channels: this.channels, activity: this.activity, presence: this.presence },
+      { chat: this.chat, threads: this.threads, files: this.files, search: this.search, reactions: this.reactions, users: this.users, usergroups: this.usergroups, channels: this.channels, activity: this.activity, presence: this.presence },
       this.registry,
       this.logger,
     );
@@ -564,8 +565,8 @@ export class GabrielClient {
         return;
       case "subteam_updated":
       case "subteam_created": {
-        const st = (frame.subteam ?? {}) as { id?: string; handle?: string; name?: string; users?: string[] };
-        if (st.id) this.hydrator.upsertUsergroup({ id: st.id, handle: st.handle ?? "", ...(st.name ? { name: st.name } : {}), ...(st.users ? { users: st.users } : {}) });
+        const rec = toUsergroupRecord((frame.subteam ?? {}) as Record<string, unknown>);
+        if (rec) this.hydrator.upsertUsergroup(rec);
         break;
       }
       case "channel_rename":
@@ -1154,6 +1155,7 @@ export class GabrielClient {
     this.presence.onHello(epoch);
     const hadConnection = this.connectedOnce;
     this.connectedOnce = true;
+    if (hadConnection && !fastReconnect) this.hydrator.expireUsergroups();
     const needsColdResync = !fastReconnect && (hadConnection || this.store.persistent || this.marks.hasPinned());
     if (fastReconnect || !needsColdResync) {
       this.flushResyncBuffer(); // a resync interrupted by this reconnect must not strand its buffer

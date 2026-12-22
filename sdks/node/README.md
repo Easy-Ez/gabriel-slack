@@ -225,6 +225,7 @@ Middleware wraps every handler: `client.use(async (evt, ctx, next) => { …; awa
 | `client.presence` | `watch(userIds, { trackProfileAndDnd })` / `watchProfiles(userIds)` → handle (`unsubscribe()` / `await using`), `getStatus(userId)` |
 | `client.reactions` | `add`, `remove` (idempotent) |
 | `client.users` | `resolve(id \| ids)` (batched, cached, misses cached 10 min), `getInfo(id \| ids)` (email, title, timezone, `isDeactivated`, …), `getProfile(id)` (custom fields: team, department, manager), `getManager(id)`, `getDnd` |
+| `client.usergroups` | `list()`: active user groups `{ id, handle, name?, isMember? }`, served from memory and kept current by events; mention one with `<!subteam^ID>` (a plain `@handle` notifies nobody) |
 | `client.channels` | `resolve`, `getHistory`, `iterateHistory`, `getMessages({ channel, timestamps })`, `listDirect` / `iterateDirect({ activeSince })` (my 1:1 and group DMs with their latest activity) |
 | `client.activity` | `list({ types, limit, cursor, unreadOnly })`, `iterate({ types, since })`: the Activity feed (mentions, DMs, thread replies, reactions), each entry resolved to its full message |
 

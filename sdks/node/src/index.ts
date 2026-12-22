@@ -40,6 +40,7 @@ export type {
   UploadManyOptions,
   UploadManyResult,
   UploadOptions,
+  UsergroupRef,
   UserInfo,
   UserProfile,
   WatchedThread,
