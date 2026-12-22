@@ -6,6 +6,14 @@ All notable changes to `gabriel-slack` are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `client.usergroups.list()` (also on scoped clients from `client.scope()`; spec §7.3) returns every
+  active user group of the workspace as `UsergroupRef` `{ id, handle, name?, isMember? }`. Use it to
+  find a group's ID by its handle and mention the group with `<!subteam^ID>`; a plain `@handle` is
+  only text and notifies nobody. Once the list was read (by the start-up preload or the first call),
+  calls are answered from memory and `subteam_*` events keep it current. When the list cannot be read
+  the call fails with the error, never with an empty list, and the next call tries again.
+
 ## [0.14.0] - 2026-12-18
 
 ### Added

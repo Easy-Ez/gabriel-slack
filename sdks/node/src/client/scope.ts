@@ -1,7 +1,7 @@
 import { GabrielError } from "../errors.js";
 import type { ChannelRef, DndInfo, UserRef } from "../events/types.js";
 import type { Logger } from "../util/logger.js";
-import type { ActivityApi, ActivityItem, ActivityType, ChannelsApi, DirectConversation, FileInfo, FilesApi, HistoryMessage, ReactionsApi, SearchApi, SearchMessageHit, SearchOptions, SearchPage, ThreadContext, ThreadMessage, ThreadsApi, UploadManyOptions, UploadManyResult, UploadOptions, UserInfo, UserProfile, UsersApi } from "./apis.js";
+import type { ActivityApi, ActivityItem, ActivityType, ChannelsApi, DirectConversation, FileInfo, FilesApi, HistoryMessage, ReactionsApi, SearchApi, SearchMessageHit, SearchOptions, SearchPage, ThreadContext, ThreadMessage, ThreadsApi, UploadManyOptions, UploadManyResult, UploadOptions, UserInfo, UsergroupRef, UsergroupsApi, UserProfile, UsersApi } from "./apis.js";
 import type { ChatApi, CreateStreamOptions, SendOptions, SendResult, UpdateOptions } from "./chat.js";
 import { currentTrigger } from "./context.js";
 import type { SelfRegistry } from "./origin.js";
@@ -93,6 +93,7 @@ export class ScopedClient {
     getDnd(id: string): Promise<DndInfo>;
     getDnd(ids: string[]): Promise<Record<string, DndInfo>>;
   };
+  readonly usergroups: { list(): Promise<UsergroupRef[]> };
   readonly channels: {
     resolve(id: string): Promise<ChannelRef | null>;
     resolve(ids: string[]): Promise<Array<ChannelRef | null>>;
@@ -110,7 +111,7 @@ export class ScopedClient {
 
   constructor(
     private readonly policy: ScopePolicy,
-    api: { chat: ChatApi; threads: ThreadsApi; files: FilesApi; search: SearchApi; reactions: ReactionsApi; users: UsersApi; channels: ChannelsApi; activity: ActivityApi; presence: PresenceApi },
+    api: { chat: ChatApi; threads: ThreadsApi; files: FilesApi; search: SearchApi; reactions: ReactionsApi; users: UsersApi; usergroups: UsergroupsApi; channels: ChannelsApi; activity: ActivityApi; presence: PresenceApi },
     private readonly registry: SelfRegistry,
     private readonly logger: Logger,
   ) {
@@ -292,6 +293,7 @@ export class ScopedClient {
     };
 
     this.users = api.users;
+    this.usergroups = { list: () => api.usergroups.list() };
     this.channels = {
       resolve: api.channels.resolve.bind(api.channels) as ScopedClient["channels"]["resolve"],
       async getHistory(opts) {

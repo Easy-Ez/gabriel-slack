@@ -799,6 +799,36 @@ def _user_info(rec: UserRecord) -> UserInfo:
     )
 
 
+@dataclass(kw_only=True, slots=True)
+class UsergroupRef(_Serializable):
+    """An active user group (``@handle``). A message mentions it with ``<!subteam^{id}>``."""
+
+    #: ``S…``
+    id: str
+    #: Without the leading ``@``.
+    handle: str
+    name: str | None = None
+    #: Whether I belong to the group. ``None`` when the membership is unknown.
+    is_member: bool | None = None
+
+
+class UsergroupsApi:
+    def __init__(self, h: Hydrator) -> None:
+        self._h = h
+
+    async def list(self) -> list[UsergroupRef]:
+        """Every active user group.
+
+        Answered from memory once the list was read (the preload does it at start) and kept current
+        by events; raises when the list cannot be read.
+        """
+        await self._h.load_usergroups()
+        return [
+            UsergroupRef(id=g.id, handle=g.handle, name=g.name, is_member=self._h.subteam_membership(g.id))
+            for g in self._h.active_usergroups()
+        ]
+
+
 class UsersApi:
     def __init__(self, h: Hydrator, core: GabrielCore, search: SearchApi) -> None:
         self._h = h

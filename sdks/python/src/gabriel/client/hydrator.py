@@ -67,6 +67,37 @@ class UsergroupRecord:
     handle: str
     name: str | None = None
     users: list[str] | None = None
+    #: Switched off in Slack: not offered any more, but its handle still renders old mentions.
+    disabled: bool | None = None
+
+
+def to_usergroup_record(raw: Obj) -> UsergroupRecord | None:
+    """A user group as ``usergroups.list`` and the ``subteam_*`` frames carry it."""
+    id = _s(raw.get("id"))
+    if not id:
+        return None
+    users = raw.get("users")
+    date_delete = _num(raw.get("date_delete"))
+    return UsergroupRecord(
+        id=id,
+        handle=_s(raw.get("handle")) or "",
+        name=_s(raw.get("name")),
+        users=[u for u in users if isinstance(u, str)] if isinstance(users, list) else None,
+        disabled=date_delete != 0 if date_delete is not None else None,
+    )
+
+
+def _merge_usergroup(older: UsergroupRecord | None, newer: UsergroupRecord) -> UsergroupRecord:
+    """``newer`` over ``older``; what ``newer`` does not say is kept."""
+    if older is None:
+        return newer
+    return UsergroupRecord(
+        id=newer.id,
+        handle=newer.handle,
+        name=newer.name if newer.name is not None else older.name,
+        users=newer.users if newer.users is not None else older.users,
+        disabled=newer.disabled if newer.disabled is not None else older.disabled,
+    )
 
 
 def to_user_record(raw: Obj, self_team_id: str) -> UserRecord:
@@ -207,6 +238,13 @@ class Hydrator:
         self.my_subteams: set[str] = set()
         #: Groups whose membership is known (in ``my_subteams`` or not).
         self._known_subteams: set[str] = set()
+        #: The whole list was read and frames have kept it current since.
+        self._usergroups_complete = False
+        self._usergroups_loading: asyncio.Task[None] | None = None
+        #: Groups a frame changed while the list was being read: the frame is newer than the response.
+        self._usergroups_touched: set[str] = set()
+        #: Same, for my membership.
+        self._memberships_touched: set[str] = set()
         #: message ts → thread root ts ("" = not in a thread)
         self._thread_roots: LruCache[str, str] = LruCache(20_000, 60 * 60.0)
 
@@ -305,19 +343,19 @@ class Hydrator:
         return self._usergroups.get(id)
 
     def upsert_usergroup(self, rec: UsergroupRecord) -> None:
-        prev = self._usergroups.get(rec.id)
-        if prev is None:
-            self._usergroups[rec.id] = rec
-            return
-        self._usergroups[rec.id] = UsergroupRecord(
-            id=rec.id,
-            handle=rec.handle,
-            name=rec.name if rec.name is not None else prev.name,
-            users=rec.users if rec.users is not None else prev.users,
-        )
+        self._usergroups_touched.add(rec.id)
+        self._usergroups[rec.id] = _merge_usergroup(self._usergroups.get(rec.id), rec)
+
+    def active_usergroups(self) -> list[UsergroupRecord]:
+        """Every active group; complete once :meth:`load_usergroups` returned."""
+        return [g for g in self._usergroups.values() if not g.disabled and g.handle]
 
     def set_subteam_membership(self, id: str, is_member: bool) -> None:
         """Records whether I belong to a user group."""
+        self._memberships_touched.add(id)
+        self._store_membership(id, is_member)
+
+    def _store_membership(self, id: str, is_member: bool) -> None:
         self._known_subteams.add(id)
         if is_member:
             self.my_subteams.add(id)
@@ -333,26 +371,69 @@ class Hydrator:
     def record_thread_root(self, ts: str, root_ts: str | None) -> None:
         self._thread_roots.set(ts, root_ts or "")
 
-    async def preload_usergroups(self, self_user_id: str) -> None:
+    async def preload_usergroups(self) -> None:
         """Loads usergroup handles and my memberships (best effort)."""
         try:
-            res = await self._core.call_web_api(
-                "usergroups.list", {"include_users": True}, RequestOpts(reason="gabriel-usergroups")
-            )
-            for g in res.get("usergroups") or []:
-                if not isinstance(g, dict):
-                    continue
-                id = _s(g.get("id"))
-                if not id:
-                    continue
-                users = [u for u in g["users"] if isinstance(u, str)] if isinstance(g.get("users"), list) else None
-                self.upsert_usergroup(
-                    UsergroupRecord(id=id, handle=_s(g.get("handle")) or "", name=_s(g.get("name")), users=users)
-                )
-                if users is not None:
-                    self.set_subteam_membership(id, self_user_id in users)
+            await self.load_usergroups()
         except Exception as err:
             self._logger.warn({"err": str(err)}, "usergroup preload failed; usergroup mentions may be incomplete")
+
+    async def load_usergroups(self) -> None:
+        """Reads the whole list unless it is known; concurrent callers share one request."""
+        while not self._usergroups_complete:
+            load = self._usergroups_loading
+            if load is None:
+                self._usergroups_touched.clear()
+                self._memberships_touched.clear()
+                load = asyncio.ensure_future(self._read_usergroups())
+                self._usergroups_loading = load
+                load.add_done_callback(self._usergroups_read)
+            # Shielded: a caller that gives up does not cancel the read for the others. A read that
+            # expired meanwhile leaves the list incomplete, so the loop waits for the next one.
+            await asyncio.shield(load)
+
+    async def _read_usergroups(self) -> None:
+        load = asyncio.current_task()
+        res = await self._core.call_web_api(
+            "usergroups.list", {"include_users": True}, RequestOpts(reason="gabriel-usergroups")
+        )
+        if self._usergroups_loading is load:
+            self._store_usergroups(res.get("usergroups") or [])
+            self._usergroups_complete = True
+
+    def _usergroups_read(self, load: asyncio.Task[None]) -> None:
+        if self._usergroups_loading is load:
+            self._usergroups_loading = None
+        if not load.cancelled():
+            load.exception()  # seen here, so a read nobody waits for any more does not warn
+
+    def expire_usergroups(self) -> None:
+        """Frames may have been missed: the next :meth:`load_usergroups` reads the list again."""
+        self._usergroups_complete = False
+        self._usergroups_loading = None
+
+    def _store_usergroups(self, raws: list[Any]) -> None:
+        listed: set[str] = set()
+        for raw in raws:
+            rec = to_usergroup_record(raw) if isinstance(raw, dict) else None
+            if rec is None:
+                continue
+            listed.add(rec.id)
+            known = self._usergroups.get(rec.id)
+            touched = rec.id in self._usergroups_touched
+            if touched and known is not None:
+                merged = _merge_usergroup(rec, known)
+                merged.handle = known.handle or rec.handle
+                self._usergroups[rec.id] = merged
+            else:
+                if rec.disabled is None:
+                    rec.disabled = False
+                self._usergroups[rec.id] = _merge_usergroup(known, rec)
+            if rec.users is not None and rec.id not in self._memberships_touched:
+                self._store_membership(rec.id, self.self_user_id in rec.users)
+        for id, group in self._usergroups.items():
+            if id not in listed and id not in self._usergroups_touched:
+                group.disabled = True
 
     async def thread_root_of(self, channel: str, ts: str) -> str | None:
         """Thread root of a message ts within a channel (None = not threaded)."""

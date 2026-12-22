@@ -35,6 +35,8 @@ if TYPE_CHECKING:
         ThreadContext,
         ThreadMessage,
         ThreadsApi,
+        UsergroupRef,
+        UsergroupsApi,
         UserInfo,
         UserProfile,
         UsersApi,
@@ -471,6 +473,14 @@ class _ScopedUsers:
         return await self._users.get_dnd(ids)
 
 
+class _ScopedUsergroups:
+    def __init__(self, usergroups: UsergroupsApi) -> None:
+        self._usergroups = usergroups
+
+    async def list(self) -> list[UsergroupRef]:
+        return await self._usergroups.list()
+
+
 class _ScopedChannels:
     def __init__(self, scope: ScopedClient, channels: ChannelsApi) -> None:
         self._scope = scope
@@ -604,6 +614,7 @@ class ScopedClient:
         search: SearchApi,
         reactions: ReactionsApi,
         users: UsersApi,
+        usergroups: UsergroupsApi,
         channels: ChannelsApi,
         activity: ActivityApi,
         presence: PresenceApi,
@@ -620,6 +631,7 @@ class ScopedClient:
         self.search = _ScopedSearch(self, search)
         self.reactions = _ScopedReactions(self, reactions)
         self.users = _ScopedUsers(users)
+        self.usergroups = _ScopedUsergroups(usergroups)
         self.channels = _ScopedChannels(self, channels)
         self.activity = _ScopedActivity(self, activity)
         self.presence = _ScopedPresence(presence)

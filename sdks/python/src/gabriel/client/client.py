@@ -54,6 +54,7 @@ from .apis import (
     ThreadsApi,
     ThreadWatchHooks,
     ThreadWatchResult,
+    UsergroupsApi,
     UsersApi,
     WatchedThread,
 )
@@ -73,7 +74,7 @@ from .context import (
 )
 from .executor import JobHandle, KeyedExecutor
 from .files import FilesApi, FilesHooks
-from .hydrator import HydrationResult, Hydrator, UsergroupRecord
+from .hydrator import HydrationResult, Hydrator, UsergroupRecord, to_usergroup_record
 from .origin import LoopBreaker, SelfRegistry
 from .presence import PresenceApi
 from .recovery import (
@@ -561,6 +562,7 @@ class GabrielClient:
         self.search = SearchApi(self.core, self._hydrator)
         self.reactions = ReactionsApi(self.core)
         self.users = UsersApi(self._hydrator, self.core, self.search)
+        self.usergroups = UsergroupsApi(self._hydrator)
         self.channels = ChannelsApi(self.core, self._hydrator)
         self.activity = ActivityApi(self.core, self._hydrator)
         self.presence = PresenceApi(self.core, self._hydrator, self._emit_synthetic, self._logger)
@@ -678,7 +680,7 @@ class GabrielClient:
         self._started = True
         self._stopping = False
         try:
-            session = await self.core.initialize()
+            await self.core.initialize()
         except BaseException:
             self._started = False
             raise
@@ -686,7 +688,7 @@ class GabrielClient:
         self._marks_loaded = True
         if self._preload_usergroups:
             # Wait at most 5 s, but let a slow usergroups.list finish in the background.
-            preload = spawn(self._hydrator.preload_usergroups(session.user_id), self._tasks)
+            preload = spawn(self._hydrator.preload_usergroups(), self._tasks)
             await asyncio.wait({preload}, timeout=5.0)
         ready: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._ready_waiters.append(ready)
@@ -785,6 +787,7 @@ class GabrielClient:
             search=self.search,
             reactions=self.reactions,
             users=self.users,
+            usergroups=self.usergroups,
             channels=self.channels,
             activity=self.activity,
             presence=self.presence,
@@ -957,17 +960,9 @@ class GabrielClient:
             return
         if t in ("subteam_updated", "subteam_created"):
             raw_st = frame.get("subteam")
-            st: dict[str, Any] = raw_st if isinstance(raw_st, dict) else {}
-            if st.get("id"):
-                users = st.get("users")
-                self._hydrator.upsert_usergroup(
-                    UsergroupRecord(
-                        id=st["id"],
-                        handle=st.get("handle") or "",
-                        name=st.get("name") or None,
-                        users=list(users) if isinstance(users, list) else None,
-                    )
-                )
+            rec = to_usergroup_record(raw_st) if isinstance(raw_st, dict) else None
+            if rec is not None:
+                self._hydrator.upsert_usergroup(rec)
         elif t in ("channel_rename", "group_rename", "im_created", "channel_archive", "group_archive"):
             ch = frame.get("channel")
             id = ch if isinstance(ch, str) else ch.get("id") if isinstance(ch, dict) else None
@@ -1626,6 +1621,8 @@ class GabrielClient:
         self.presence.on_hello(epoch)
         had_connection = self._connected_once
         self._connected_once = True
+        if had_connection and not fast_reconnect:
+            self._hydrator.expire_usergroups()
         needs_cold_resync = not fast_reconnect and (
             had_connection or self._store.persistent or self._marks.has_pinned()
         )

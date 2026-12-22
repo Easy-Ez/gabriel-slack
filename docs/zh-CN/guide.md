@@ -197,6 +197,7 @@ client.on("message.created", async (evt, ctx) => {
 | `client.presence` | `watch(userIds, { trackProfileAndDnd })`、`watchProfiles(userIds)`、`getStatus(userId)` |
 | `client.reactions` | `add`、`remove`（重复添加 / 移除不报错） |
 | `client.users` | `resolve(id \| ids)`、`getInfo(id \| ids)`（邮箱、职位、时区、`isDeactivated` 等）、`getProfile(id)`（自定义资料字段：Team、Department、Manager）、`getManager(id)`、`getDnd` |
+| `client.usergroups` | `list()`：启用中的用户组 `{ id, handle, name?, isMember? }`，从内存返回并随事件更新 |
 | `client.channels` | `resolve`、`getHistory`、`iterateHistory`、`getMessages({ channel, timestamps })`、`listDirect` / `iterateDirect({ activeSince })`（我的私信与群聊及其最近活动时间） |
 | `client.activity` | `list({ types, limit, cursor, unreadOnly })`、`iterate({ types, since })`：活动流（提及、私信、线程回复、表情回应），每一项解析为完整消息 |
 
@@ -243,6 +244,13 @@ const info = await client.users.getInfo("U0123456789");
 if (info?.isDeactivated) console.log(`${info.realName} 已离职`);
 const profile = await client.users.getProfile("U0123456789"); // { fields, team?, department?, managerField? }
 const manager = await client.users.getManager("U0123456789"); // UserInfo | null
+```
+
+**提及用户组：** 消息里要写 `<!subteam^ID>` 才会通知组员，直接写 `@oncall` 只是普通文字。用 `usergroups.list()` 按 handle 找到 ID；列表读取失败时会抛错，不会返回空数组。
+
+```typescript
+const oncall = (await client.usergroups.list()).find((g) => g.handle === "oncall");
+if (oncall) await client.chat.send({ channel: "C0123456789", markdown: `<!subteam^${oncall.id}> 请看一下` });
 ```
 
 ## 7. 接入 AI Agent 的安全护栏
