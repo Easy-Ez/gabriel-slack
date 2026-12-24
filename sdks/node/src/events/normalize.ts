@@ -343,6 +343,7 @@ function normalizeMessageCreated(frame: RawWsFrame, ctx: NormalizeContext): Draf
   const thread = threadOf(frame, ts, subtype);
   const mentionReasons = mentionReasonsOf(mentions, ctx);
   const clientMsgId = str(frame.client_msg_id);
+  const ephemeral = frame.is_ephemeral === true;
   const evt = {
     type: "message.created",
     eventId: `${channel}:${ts}:created`,
@@ -362,6 +363,7 @@ function normalizeMessageCreated(frame: RawWsFrame, ctx: NormalizeContext): Draf
     isMentioningMe: mentionReasons.length > 0,
     files: toFileRefs(frame.files),
     linkPreviews: [],
+    ...(ephemeral ? { isEphemeral: true } : {}),
     ...(subtype ? { subtype } : {}),
     raw: frame,
   } as unknown as MessageCreatedEvent;
@@ -375,7 +377,8 @@ function normalizeMessageCreated(frame: RawWsFrame, ctx: NormalizeContext): Draf
     threadKey: thread?.rootTs ?? ts,
     needs,
     dedupe: true,
-    createdTs: ts,
+    // An ephemeral message is not in the history, so it must not move a recovery watermark.
+    ...(ephemeral ? {} : { createdTs: ts }),
     render(r) {
       evt.markdown = renderMessageMarkdown(frame, r);
       evt.linkPreviews = extractLinkPreviews(frame, r);
@@ -459,6 +462,8 @@ function normalizeMessageChanged(frame: RawWsFrame, ctx: NormalizeContext): Draf
     currentLinkPreviews: [],
     editedAt: str(edited.ts) ?? eventTs,
     ...(threadTs ? { threadTs } : {}),
+    ...(ctx.delivery === "backfill" ? { delivery: "backfill" as const } : {}),
+    ...(message.is_ephemeral === true ? { isEphemeral: true as const } : {}),
     raw: frame,
   };
   if (previous) collectMessageNeeds(needs, previous, extractMentions(splitAttribution(previous.blocks).rest, str(previous.text)));
@@ -483,7 +488,7 @@ function normalizeMessageChanged(frame: RawWsFrame, ctx: NormalizeContext): Draf
   };
 }
 
-function normalizeMessageDeleted(frame: RawWsFrame): Draft | null {
+function normalizeMessageDeleted(frame: RawWsFrame, ctx: NormalizeContext): Draft | null {
   const channel = str(frame.channel);
   const deletedTs = str(frame.deleted_ts) ?? str(frame.ts);
   if (!channel || !deletedTs) return null;
@@ -497,6 +502,7 @@ function normalizeMessageDeleted(frame: RawWsFrame): Draft | null {
     channel: makeChannelRef(channel),
     ...(previous !== undefined ? { previousMessage: previous } : {}),
     ...(threadTs ? { threadTs } : {}),
+    ...(ctx.delivery === "backfill" ? { delivery: "backfill" as const } : {}),
   };
   const needs = emptyNeeds();
   needs.channels.add(channel);
@@ -837,7 +843,7 @@ export function normalizeFrame(frame: RawWsFrame, ctx: NormalizeContext): Draft 
       const subtype = str(frame.subtype);
       if (!subtype || MESSAGE_CREATED_SUBTYPES.has(subtype)) return normalizeMessageCreated(frame, ctx);
       if (subtype === "message_changed") return normalizeMessageChanged(frame, ctx);
-      if (subtype === "message_deleted") return normalizeMessageDeleted(frame);
+      if (subtype === "message_deleted") return normalizeMessageDeleted(frame, ctx);
       if (subtype === "message_replied") return normalizeMessageReplied(frame);
       return normalizeMessageOther(frame, subtype);
     }

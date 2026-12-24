@@ -166,7 +166,8 @@ Key fields of `MessageCreatedEvent`: `ts`, `channel` (`id`, `name`, `is_private`
 `@Name`), `link_previews` (`LinkPreview(url, service_name, title, text, forwarded)`: link unfurls
 and forwarded messages, never part of `markdown`), `thread` (`root_ts`, `is_reply`, `broadcast` or `None`), `is_thread_reply`,
 `thread_ts`, `mentions`, `mention_reasons`, `is_mentioning_me`, `files`, `delivery` (`realtime` |
-`backfill`), `raw`. `MessageUpdatedEvent` carries `current_link_previews`; Slack often adds a
+`backfill`), `raw`. `is_ephemeral` is `True` on messages only you can see; Slack does not store them, so
+`ctx.reply()`, `ctx.reply_stream()` and `ctx.react()` reject them with `INVALID_STATE`. `MessageUpdatedEvent` carries `current_link_previews`; Slack often adds a
 preview a few seconds after the message, as an update whose `current_markdown` did not change.
 
 **Forwarded messages.** When someone forwards a Slack message, the message's own `markdown` is empty
@@ -319,6 +320,11 @@ it is self-declared by the sender, so treat it as a display hint, never as proof
   across channels and threads; a thread whose root (`messages.list`) shows no reply newer than its
   watermark is not read. `watched_threads_max_age` (seconds, default none) drops threads you posted
   in or subscribed to once they have been idle that long.
+* **Edits and deletions while disconnected** — a cold reconnect, restart or overflow recovery also
+  reads the last `RecoveryOptions.recent_messages_limit` delivered messages again (default 200, at
+  most 1000, `0` turns it off). What changed arrives as `message.updated` / `message.deleted` with
+  `delivery="backfill"` and without the previous content, counted in
+  `ConnectionGapEvent.updates_recovered`. The state store keeps timestamps only, never content.
 * **Extra threads on a cold start**: replies in old threads you never took part in are invisible to
   recovery, and Slack cannot list which old threads got new replies. Return the ones your
   application knows about from `RecoveryOptions.extra_threads` (sync or async, called once per
@@ -410,7 +416,7 @@ GabrielClient(
     recovery=RecoveryOptions(max_pages_per_channel=10, watched_threads_limit=100, watched_threads_max_age=None,
                              max_explicit_thread_watches=500, thread_reply_grace=2.0, resync_buffer_limit=10_000,
                              extra_threads=None, max_extra_threads=200, extra_threads_timeout=5.0,
-                             max_concurrent_reads=3),
+                             max_concurrent_reads=3, recent_messages_limit=200),
     state_store=FileStateStore("/var/lib/my-agent/gabriel"),
     logger=console_logger("info"),       # default: stdlib logging, logger name "gabriel"
     metrics=my_metrics,                  # increment(name, labels) / observe(name, value, labels)

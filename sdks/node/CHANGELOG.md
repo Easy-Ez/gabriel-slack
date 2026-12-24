@@ -6,6 +6,28 @@ All notable changes to `gabriel-slack` are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Edits and deletions made while disconnected (spec §10.4). A cold reconnect, a restart with a persistent
+  state store and an overflow recovery read the last `recovery.recentMessagesLimit` delivered messages again
+  (default 200, at most 1000, `0` turns it off) and deliver what changed as `message.updated` /
+  `message.deleted` with `delivery: "backfill"`, without the previous content. `connection.gap.updatesRecovered`
+  counts them. Unchanged messages cost only their timestamp. The state store keeps channel, timestamps
+  and versions, never content.
+- `isEphemeral: true` on `message.created` / `message.updated` marks messages only the signed-in user can
+  see (spec §6.6). `toLLMContext()` says so too.
+
+### Changed
+- Web API, EdgeAPI and WebSocket requests now have the query, form fields, order and headers of the
+  current Slack web client (spec §4, §5.1), with Chrome 158 as the User-Agent. `_x_num_retries` counts
+  the attempts, and `gabriel-*` values are no longer sent as `_x_reason`. New metadata fields
+  `buildId`, `secChUa`, `secChUaPlatform`: they are dropped when only the
+  `agentVersion` / `userAgent` they belong to is overridden.
+- `ctx.reply()`, `ctx.replyStream()` and `ctx.react()` on an ephemeral message fail with `INVALID_STATE`
+  instead of writing to a thread nobody else can see.
+
+### Fixed
+- Ephemeral messages no longer move the recovery watermark: they are not in the channel history.
+
 ## [0.15.0] - 2026-12-22
 
 ### Added

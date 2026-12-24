@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import json
 import random as _random
-import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, overload
@@ -18,10 +17,11 @@ from urllib.parse import urlencode
 
 from ..errors import GabrielError
 from ..util.aio import full_jitter_delay, spawn
+from ..util.clock import awake_and_asleep_clock
 from ..util.logger import Logger, silent_logger
 from ..util.redact import scrub_secrets
 from .auth import AuthManager, RefreshTrigger
-from .metadata import ClientMetadata, Endpoints, build_start_args
+from .metadata import ClientMetadata, Endpoints, build_start_args, handshake_headers
 from .types import MetricsSink, RawWsFrame, WebSocketFactory, WebSocketLike, noop_metrics
 
 FIRST_SEQ_ID = 16385  # 0x4001, as used by the web client
@@ -228,7 +228,7 @@ class WsConnection:
         logger: Logger = silent_logger,
         metrics: MetricsSink = noop_metrics,
         gateway_server: str | None = None,
-        now: Callable[[], float] = time.monotonic,
+        now: Callable[[], float] = awake_and_asleep_clock,
         random: Callable[[], float] = _random.random,
         timings: WsTimings | None = None,
     ) -> None:
@@ -427,11 +427,7 @@ class WsConnection:
         self._epoch += 1
         epoch = self._epoch
         self._set_state("CONNECTING_FAST" if use_fast else "CONNECTING_COLD")
-        headers = {
-            "Cookie": self._auth.cookie_header(),
-            "Origin": self._metadata.origin,
-            "User-Agent": self._metadata.user_agent,
-        }
+        headers = handshake_headers(self._metadata, self._auth.cookie_header())
         self._run_task = spawn(self._run(epoch, url, headers), self._tasks)
 
     async def _run(self, epoch: int, url: str, headers: dict[str, str]) -> None:

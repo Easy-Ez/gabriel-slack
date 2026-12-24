@@ -1,10 +1,9 @@
-import { randomBytes } from "node:crypto";
 import { GabrielError, TOKEN_INVALID_ERRORS, cancelledError, describeAttempts, fromSlackError, transportDetail, type AttemptOutcome, type RequestAttempt } from "../errors.js";
 import { anySignal, fullJitterDelay, sleep } from "../util/async.js";
 import type { Logger } from "../util/logger.js";
 import type { AuthManager, WorkspaceSession } from "./auth.js";
 import { challengeFrom } from "./dbsc.js";
-import type { ClientMetadata, Endpoints } from "./metadata.js";
+import { apiHeaders, type ClientMetadata, type Endpoints } from "./metadata.js";
 import type { FetchLike, MetricsSink, RequestOpts } from "./types.js";
 
 export const DEFAULT_WEB_API_TIMEOUT_MS = 15_000;
@@ -102,8 +101,9 @@ export function describeNonJson(resp: Response, requestUrl: string, bodyBytes: n
   return parts.join(", ");
 }
 
-function xId(now: number): string {
-  return `${randomBytes(4).toString("hex")}-${(now / 1000).toFixed(3)}`;
+/** The web client's request ID: its build ID (not a random value) and the time in seconds. */
+function xId(buildId: string | undefined, now: number): string {
+  return `${buildId ?? "noversion"}-${(now / 1000).toFixed(3)}`;
 }
 
 /**
@@ -133,23 +133,33 @@ export class HttpEngine {
       return Promise.reject(new GabrielError("INVALID_ARGUMENT", `invalid Web API method name`));
     }
     const safe = opts.retry === "none" ? false : opts.retry === "safe" ? true : isSafeToRetry(method, fields);
-    return this.execute<T>(`web:${method}`, method, safe, opts, DEFAULT_WEB_API_TIMEOUT_MS, (session) => {
+    return this.execute<T>(`web:${method}`, method, safe, opts, DEFAULT_WEB_API_TIMEOUT_MS, (session, attempt) => {
       const url = new URL(`api/${method}`, session.apiBase);
-      url.searchParams.set("_x_id", xId(this.now()));
-      url.searchParams.set("slack_route", session.teamId);
-      url.searchParams.set("_x_version_ts", this.deps.metadata.agentVersion);
-      url.searchParams.set("_x_gantry", "true");
+      const { buildId, agentVersion } = this.deps.metadata;
+      // Names, values and order of the web client. `_x_background`: no window has the focus.
+      const query: Array<[string, string]> = [
+        ["_x_id", xId(buildId, this.now())],
+        ["_x_gantry", "true"],
+        ["_x_desktop_ia", "4"],
+        ["_x_ia_version", "ia4"],
+        ["slack_route", session.teamId],
+        ["_x_version_ts", agentVersion],
+        ["_x_background", "true"],
+        ["_x_frontend_build_type", "current"],
+        ["_x_num_retries", String(attempt)],
+      ];
+      for (const [k, v] of query) url.searchParams.set(k, v);
       const form = new FormData();
       form.set("token", session.token);
       for (const [k, v] of Object.entries(fields)) {
         const encoded = encodeField(v);
         if (encoded !== undefined) form.set(k, encoded);
       }
-      form.set("_x_reason", opts.reason ?? "gabriel-sdk");
+      if (opts.reason) form.set("_x_reason", opts.reason);
       form.set("_x_mode", "online");
-      form.set("_x_sonic", "true");
       form.set("_x_app_name", "client");
-      return { url: url.toString(), init: { method: "POST", headers: this.headers(session), body: form } };
+      form.set("_x_sonic", "true");
+      return { url: url.toString(), init: { method: "POST", headers: this.apiHeaders(), body: form } };
     });
   }
 
@@ -159,15 +169,15 @@ export class HttpEngine {
       return Promise.reject(new GabrielError("INVALID_ARGUMENT", "invalid EdgeAPI endpoint (expected e.g. \"users/info\")"));
     }
     const safe = opts.retry !== "none";
-    return this.execute<T>(`edge:${endpoint}`, endpoint, safe, opts, DEFAULT_EDGE_API_TIMEOUT_MS, (session) => {
+    return this.execute<T>(`edge:${endpoint}`, endpoint, safe, opts, DEFAULT_EDGE_API_TIMEOUT_MS, (session, attempt) => {
       const url = new URL(`${session.teamId}/${endpoint}`, this.deps.endpoints.edgeApiBase);
       url.searchParams.set("_x_app_name", "client");
-      url.searchParams.set("_x_num_retries", "0");
+      url.searchParams.set("_x_num_retries", String(attempt));
       return {
         url: url.toString(),
         init: {
           method: "POST",
-          headers: { ...this.headers(session), "Content-Type": "application/json" },
+          headers: { ...this.apiHeaders(), "Content-Type": "text/plain;charset=UTF-8" },
           body: JSON.stringify({ token: session.token, ...payload }),
         },
       };
@@ -184,7 +194,7 @@ export class HttpEngine {
       throw new GabrielError("INVALID_ARGUMENT", `refusing to send session credentials to non-Slack host ${target.hostname}`);
     }
     const session = this.deps.auth.current();
-    const headers: Record<string, string> = { ...this.headers(session), ...(init.headers as Record<string, string> | undefined) };
+    const headers: Record<string, string> = { ...this.fileHeaders(), ...(init.headers as Record<string, string> | undefined) };
     if (opts.bearer !== false) headers.Authorization = `Bearer ${session.token}`;
     try {
       return await this.deps.fetch(target.toString(), { ...init, headers, redirect: "follow" });
@@ -194,7 +204,11 @@ export class HttpEngine {
     }
   }
 
-  private headers(_session: WorkspaceSession): Record<string, string> {
+  private apiHeaders(): Record<string, string> {
+    return apiHeaders(this.deps.metadata, this.deps.auth.cookieHeader());
+  }
+
+  private fileHeaders(): Record<string, string> {
     return {
       Cookie: this.deps.auth.cookieHeader(),
       Origin: this.deps.metadata.origin,
@@ -208,7 +222,7 @@ export class HttpEngine {
     safe: boolean,
     opts: RequestOpts,
     defaultTimeout: number,
-    build: (session: WorkspaceSession) => { url: string; init: RequestInit },
+    build: (session: WorkspaceSession, attempt: number) => { url: string; init: RequestInit },
   ): Promise<T> {
     let attempt = 0;
     let authReplayed = false;
@@ -223,7 +237,7 @@ export class HttpEngine {
       await this.waitCooldown(bucket, opts.signal);
       const session = this.deps.auth.current();
       const bindingVersion = this.deps.auth.bindingVersion;
-      const { url, init } = build(session);
+      const { url, init } = build(session, attempt);
       if (!isTrustedHost(url, this.deps.endpoints)) {
         throw new GabrielError("INVALID_ARGUMENT", `refusing to send session credentials to ${new URL(url).host}`);
       }

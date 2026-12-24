@@ -278,6 +278,10 @@ class MessageCreatedEvent(BaseEvent):
     thread_ts: str | None = None
     #: Raw message subtype (``file_share``, ``thread_broadcast``, ``bot_message``, …) if any.
     subtype: str | None = None
+    #: True when only the signed-in user can see the message ("Only visible to you"), else None.
+    #: Slack keeps no such message: it is not in the history, has no thread, and ``ctx.reply()`` /
+    #: ``ctx.react()`` reject it (spec §6.6).
+    is_ephemeral: Literal[True] | None = None
     #: Self-declared agent attribution line, removed from ``markdown`` (spec §9.1). Unverified.
     attribution: MessageAttribution | None = None
 
@@ -306,6 +310,10 @@ class MessageUpdatedEvent(BaseEvent):
     thread_ts: str | None = None
     #: Attribution line of the current content (spec §9.1). Unverified.
     attribution: MessageAttribution | None = None
+    #: ``"backfill"`` when the edit was made while disconnected and found by a recovery (spec §10.4).
+    delivery: Literal["backfill"] | None = None
+    #: True when only the signed-in user can see the message, else None.
+    is_ephemeral: Literal[True] | None = None
 
 
 @dataclass(kw_only=True, slots=True)
@@ -315,6 +323,8 @@ class MessageDeletedEvent(BaseEvent):
     channel: ChannelRef
     previous_message: Any = None
     thread_ts: str | None = None
+    #: ``"backfill"`` when the message was deleted while disconnected and a recovery noticed (spec §10.4).
+    delivery: Literal["backfill"] | None = None
 
 
 @dataclass(kw_only=True, slots=True)
@@ -555,6 +565,7 @@ class ConnectionGapEvent(BaseEvent):
     TYPE: ClassVar[str] = "connection.gap"
     cause: Literal["fast_reconnect_reconcile", "cold_resync", "overflow", "state_store_unavailable"]
     recovered: bool
+    #: Messages delivered by the recovery.
     recovered_count: int
     channels_recovered: list[str] = field(default_factory=list)
     threads_recovered: list[GapThread] = field(default_factory=list)
@@ -562,6 +573,8 @@ class ConnectionGapEvent(BaseEvent):
     unrecovered: list[GapRange] = field(default_factory=list)
     from_ts: str | None = None
     to_ts: str | None = None
+    #: Edits and deletions of earlier messages delivered by the recovery (spec §10.4); None when none.
+    updates_recovered: int | None = None
 
 
 @dataclass(kw_only=True, slots=True)

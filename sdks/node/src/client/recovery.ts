@@ -486,7 +486,7 @@ async function latestReplies(
           core.callWebApi<{ messages_data?: Record<string, { messages?: Array<Record<string, unknown>> }> }>(
             "messages.list",
             { message_ids: [...ids].map(([channel, timestamps]) => ({ channel, timestamps })), org_wide_aware: true, cached_latest_updates: "{}" },
-            { reason: "gabriel-gap-recovery" },
+            { reason: "messages-ufm" },
           ),
         );
         for (const [channel, data] of Object.entries(res.messages_data ?? {})) {
@@ -538,6 +538,8 @@ export interface RecoverGapOptions {
   maxConcurrentReads?: number;
   logger: Logger;
   extraThreads?: { threads: ExtraThread[]; truncated: boolean };
+  /** Pool shared with other reads of the same recovery; default: one of `maxConcurrentReads` slots. */
+  gate?: ReadGate;
 }
 
 /**
@@ -564,12 +566,12 @@ export async function recoverGap(core: GabrielCore, channels: ChannelsApi, marks
   const tracked = wms.size > 0 || watched.length > 0;
   const extra = opts.extraThreads ?? { threads: [], truncated: false };
   if (!tracked && extra.threads.length === 0) return { frames, untracked, gap };
-  const gate = createReadGate(normalizeRecoveryConcurrency(opts.maxConcurrentReads));
+  const gate = opts.gate ?? createReadGate(normalizeRecoveryConcurrency(opts.maxConcurrentReads));
 
   let latestByChannel = new Map<string, string>();
   if (tracked) {
     try {
-      const counts = await gate(() => core.callWebApi<Record<string, Array<{ id?: string; latest?: string }>>>("client.counts", {}, { reason: "gabriel-gap-recovery" }));
+      const counts = await gate(() => core.callWebApi<Record<string, Array<{ id?: string; latest?: string }>>>("client.counts", {}, { reason: "fetchClientCountsOnConnect" }));
       for (const group of ["channels", "mpims", "ims"]) {
         for (const c of counts[group] ?? []) if (c.id && c.latest && isTs(c.latest)) latestByChannel.set(c.id, c.latest);
       }

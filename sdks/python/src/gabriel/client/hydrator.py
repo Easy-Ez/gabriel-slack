@@ -394,9 +394,7 @@ class Hydrator:
 
     async def _read_usergroups(self) -> None:
         load = asyncio.current_task()
-        res = await self._core.call_web_api(
-            "usergroups.list", {"include_users": True}, RequestOpts(reason="gabriel-usergroups")
-        )
+        res = await self._core.call_web_api("usergroups.list", {"include_users": True})
         if self._usergroups_loading is load:
             self._store_usergroups(res.get("usergroups") or [])
             self._usergroups_complete = True

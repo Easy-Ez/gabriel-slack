@@ -146,6 +146,7 @@ for await (const evt of client.events()) {}                               // 拉
 | :--- | :--- |
 | `ts`、`channel`、`sender` | 消息 ID、频道（含 `name`、`isPrivate`、`isIm`）、发送者（含 `displayName`、`isBot`、`isExternal`） |
 | `text` / `markdown` | Slack 原始 mrkdwn / 发送者所写内容的标准 Markdown（提及已渲染成 `@名字`；不含链接预览） |
+| `isEphemeral` | 只有你自己能看到的消息（"仅你可见"）为 `true`，其他消息没有这个字段。Slack 不保存这种消息，`ctx.reply()` / `ctx.replyStream()` / `ctx.react()` 会抛 `INVALID_STATE`；要在频道里发言请用 `client.chat.send()` |
 | `linkPreviews` | 链接预览（unfurl）列表：`{ url, serviceName?, title?, text?, forwarded? }`，由 Slack 或应用自动生成，不是发送者写的；没有时为空数组。转发的消息也在这里：`text` 是原作者写的内容，`forwarded` 是 `{ author?, channelId?, ts?, files }`，被转发的文件只在 `forwarded.files` 里，不在消息自己的 `files` 里。Slack 常在消息发出几秒后才补上预览，届时会收到一条 `currentMarkdown` 不变、`currentLinkPreviews` 有内容的 `message.updated` |
 | `thread`、`isThreadReply`、`threadTs` | 线程信息；频道主消息 `thread === null` |
 | `mentions` | 提及列表；用户组提及在已知我是否为成员时带 `includesMe: true / false`，不知道时不带 |
@@ -349,6 +350,7 @@ await client.chat.send({ channel, markdown: "我自己发的", attribution: fals
 * **顺序**：实名解析并行进行，但同频道事件严格按到达顺序派发。
 * **去重**：按 `eventId` 去重，重连重放或补拉都不会让你收到重复事件。
 * **断线补齐**：冷重连后，或者使用持久化存储重启后，SDK 会补拉错过的频道消息，以及你参与过 / 订阅过的线程回复，以 `delivery: "backfill"` 按时间顺序先派发，再派发新到的实时消息，最后派发一个 `connection.gap` 报告。`recovered === false` 时，`unrecovered[]` 会精确列出哪些范围没能补回。线程（根消息和全部回复）已经整个删除时没有可补的内容，不算失败，不会列入。频道和线程的读请求共用一个并发池，同时在途最多 `recovery.maxConcurrentReads` 个（默认 3，取值 1–16）；读线程前先用 `messages.list` 查根消息的 `latest_reply`，没有比水位新的回复就不读。`recovery.watchedThreadsMaxAgeMs`（默认不设）让"发过言 / 订阅过"的线程闲置超过这个时长后移出补拉名单，名单不再被早已沉寂的线程占满。**请对它设置告警**，而不是假定 100% 不丢。
+* **断线期间的编辑和删除**：冷重连、持久化重启或过载恢复时，SDK 还会用 `messages.list` 复查最近派发过的 `recovery.recentMessagesLimit` 条消息（默认 200，最多 1000，`0` 关闭），把断线期间的编辑和删除补成 `message.updated` / `message.deleted`，带 `delivery: "backfill"`，不带 `previousMarkdown` / `previousMessage`，条数记在 `connection.gap.updatesRecovered`。没变的消息 Slack 只返回时间戳。StateStore 里只存频道、时间戳和版本号，不存消息内容。更早的消息不复查。
 * **只在本地关注线程**：`threads.subscribe()` 会调用 `subscriptions.thread.add`，线程会出现在用户的"线程"列表里并开始通知，属于写操作。`threads.watch({ channel, threadTs, after? })` 只把线程加入本地补拉名单，不发任何写请求：名单和水位存进 StateStore，重启后照常补拉；上限 `recovery.maxExplicitThreadWatches`（默认 500，超出抛 `SUBSCRIPTION_CAP_EXCEEDED`），不会被"发过言的线程"那份 100 条的 LRU 挤掉。调用后立即补拉 `after`（默认线程根）之后的回复，以 `delivery: "backfill"` 派发，等处理器执行完再返回 `{ recovered, complete }`；网络或接口失败时不抛错，返回 `complete: false`，下次重连再补。Slack 推送了被关注线程的 `message.thread_meta_updated`，但回复本身在 `recovery.threadReplyGraceMs`（默认 2 秒）内没有实时到达时，SDK 会按水位再补拉一次。`unwatch()` 移出名单，`watched()` 列出名单和水位。
 * **冷启动时补拉额外线程**：自己没参与过的老线程里的新回复，既不在频道 history 里，也不在补拉名单里，恢复时看不到；Slack 也没有只读接口能查出哪些老线程有新回复。应用自己知道该补哪些线程时，用 `recovery.extraThreads` 返回 `{ channel, threadTs, after }` 列表。只在阻塞式恢复（`cold_resync` / `overflow`）时调用一次，快速重连不调用；每个线程用 `conversations.replies` 读一次（与其他恢复请求共用并发池），`after` 之后的回复并入同一批 backfill，按时间排序，在 `connection.ready` 之前交付。一次性、只读：不加入补拉名单，不写水位，不订阅、不标已读。已在名单里的线程跳过，格式不对的项丢掉，超过 `recovery.maxExtraThreads`（默认 200）截断并置 `connection.gap.truncated`；回调抛错或超过 `recovery.extraThreadsTimeoutMs`（默认 5 秒）只记 warn，当作没有额外线程。结果并入 `connection.gap`（`threadsRecovered` / `unrecovered`、`recoveredCount`）。
 * **状态存储**：默认 `MemoryStateStore`（重启后状态丢失）；单机长期运行用 `new FileStateStore({ dir })`，重启后从持久化的位置继续补拉。
@@ -420,7 +422,7 @@ new GabrielClient({
   recovery: { maxPagesPerChannel: 10, watchedThreadsLimit: 100, watchedThreadsMaxAgeMs: undefined,
               maxExplicitThreadWatches: 500, threadReplyGraceMs: 2_000, resyncBufferLimit: 10_000,
               extraThreads: undefined, maxExtraThreads: 200, extraThreadsTimeoutMs: 5_000,
-              maxConcurrentReads: 3 },
+              maxConcurrentReads: 3, recentMessagesLimit: 200 },
   stateStore: new FileStateStore({ dir: "/var/lib/my-agent/gabriel" }),
   logger: consoleLogger("info"),
   metrics: { increment(name, labels) {}, observe(name, value, labels) {} },
@@ -535,7 +537,7 @@ client.on("connection.gap", (e) => { if (!e.recovered) warn("消息补拉不完�
 | AI 回复后我的未读红点没了 | 发消息会推进已读位置 | 开启 `preserveUnreadCursor: true` |
 | `channels.getHistory()` 拿不到线程回复 | 频道历史本身不含普通线程回复 | 用 `threads.getContext()` |
 | 同一线程里 AI 突然不回复 | 触发了自动回复熔断 | 检查 Agent 互聊，必要时调整 `maxAutoRepliesPerMinute` |
-| 启动报 `INVALID_STATE`，提示浏览器标识过旧 | Slack 拒绝了当前 User-Agent | 设置 `advanced.metadata.userAgent` 为新版 Chrome 的 UA |
+| 启动报 `INVALID_STATE`，提示浏览器标识过旧 | Slack 拒绝了当前 User-Agent | 升级 SDK；来不及时设置 `advanced.metadata.userAgent` 为新版 Chrome 的 UA |
 | 收到 `guard.protocol_drift` | Slack 有了新的帧类型 | 可先用 `client.core.onEvent()` 处理，并反馈给维护者 |
 | 登录报 `BROWSER_NOT_FOUND` | 常见位置没有 Chrome / Chromium | 安装 Chrome，或传 `browserPath`（CLI 用环境变量 `GABRIEL_CHROME_PATH`） |
 | 登录完成后报 `AUTH_DEAD` | 登录窗口里拿到的 Cookie 持续被 Slack 拒绝 | 重新登录；仍失败时检查工作区是否限制了网页端登录 |

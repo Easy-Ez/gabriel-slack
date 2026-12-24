@@ -588,6 +588,7 @@ def _normalize_message_created(frame: RawWsFrame, ctx: NormalizeContext) -> Draf
     mentions = extract_mentions(split_attribution(frame.get("blocks"))[1], text)
     thread = _thread_of(frame, ts, subtype)
     mention_reasons = mention_reasons_of(mentions, ctx)
+    ephemeral = frame.get("is_ephemeral") is True
     evt = MessageCreatedEvent(
         event_id=f"{channel}:{ts}:created",
         ts=ts,
@@ -606,6 +607,7 @@ def _normalize_message_created(frame: RawWsFrame, ctx: NormalizeContext) -> Draf
         is_mentioning_me=len(mention_reasons) > 0,
         files=to_file_refs(frame.get("files")),
         subtype=subtype,
+        is_ephemeral=True if ephemeral else None,
         raw=frame,
     )
     needs = EntityNeeds()
@@ -640,7 +642,8 @@ def _normalize_message_created(frame: RawWsFrame, ctx: NormalizeContext) -> Draf
         thread_key=thread.root_ts if thread is not None else ts,
         needs=needs,
         dedupe=True,
-        created_ts=ts,
+        # An ephemeral message is not in the history, so it must not move a recovery watermark.
+        created_ts=None if ephemeral else ts,
         render=render,
     )
 
@@ -718,6 +721,8 @@ def _normalize_message_changed(frame: RawWsFrame, ctx: NormalizeContext) -> Draf
         current_markdown="",
         edited_at=_str(edited.get("ts")) or event_ts,
         thread_ts=thread_ts,
+        delivery="backfill" if ctx.delivery == "backfill" else None,
+        is_ephemeral=True if message.get("is_ephemeral") is True else None,
         raw=frame,
     )
     if previous is not None:
@@ -748,7 +753,7 @@ def _normalize_message_changed(frame: RawWsFrame, ctx: NormalizeContext) -> Draf
     )
 
 
-def _normalize_message_deleted(frame: RawWsFrame) -> Draft | None:
+def _normalize_message_deleted(frame: RawWsFrame, ctx: NormalizeContext) -> Draft | None:
     channel = _str(frame.get("channel"))
     deleted_ts = _str(frame.get("deleted_ts")) or _str(frame.get("ts"))
     if not channel or not deleted_ts:
@@ -762,6 +767,7 @@ def _normalize_message_deleted(frame: RawWsFrame) -> Draft | None:
         channel=_make_channel_ref(channel),
         previous_message=previous,
         thread_ts=thread_ts,
+        delivery="backfill" if ctx.delivery == "backfill" else None,
     )
     needs = EntityNeeds()
     needs.channels.add(channel)
@@ -1150,7 +1156,7 @@ def normalize_frame(frame: RawWsFrame, ctx: NormalizeContext) -> Draft | None:
             if subtype == "message_changed":
                 return _normalize_message_changed(frame, ctx)
             if subtype == "message_deleted":
-                return _normalize_message_deleted(frame)
+                return _normalize_message_deleted(frame, ctx)
             if subtype == "message_replied":
                 return _normalize_message_replied(frame)
             return _normalize_message_other(frame, subtype)

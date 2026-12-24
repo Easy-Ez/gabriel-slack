@@ -26,7 +26,7 @@ from .auth import (
     find_team,
 )
 from .http import HttpEngine
-from .metadata import DEFAULT_CLIENT_METADATA, DEFAULT_ENDPOINTS, ClientMetadata, Endpoints
+from .metadata import DEFAULT_ENDPOINTS, ClientMetadata, Endpoints, api_headers, resolve_metadata
 from .types import MetricsSink, RawWsFrame, RequestOpts, WebSocketFactory, noop_metrics
 from .ws import HelloInfo, WsConnection, WsState, WsTimings, default_ws_factory
 
@@ -136,7 +136,7 @@ class GabrielCore:
             ws_timings: WebSocket protocol timings (tests only; defaults follow the spec).
         """
         self._logger: Logger = logger or silent_logger
-        self.metadata: ClientMetadata = _merge(DEFAULT_CLIENT_METADATA, metadata)
+        self.metadata: ClientMetadata = resolve_metadata(metadata)
         self.endpoints: Endpoints = _merge(DEFAULT_ENDPOINTS, endpoints)
         self._owns_http_client = http_client is None
         self._http_client = http_client if http_client is not None else _new_http_client()
@@ -197,11 +197,7 @@ class GabrielCore:
             try:
                 resp = await self._http_client.post(
                     urljoin(provisional.api_base, "api/auth.test"),
-                    headers={
-                        "Cookie": self.auth_manager.cookie_header(),
-                        "Origin": self.metadata.origin,
-                        "User-Agent": self.metadata.user_agent,
-                    },
+                    headers=api_headers(self.metadata, self.auth_manager.cookie_header()),
                     data={"token": provisional.token},
                     timeout=15.0,
                 )

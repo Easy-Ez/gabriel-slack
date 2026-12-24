@@ -3,7 +3,7 @@ import { fullJitterDelay } from "../util/async.js";
 import type { Logger } from "../util/logger.js";
 import { scrubSecrets } from "../util/redact.js";
 import type { AuthManager, RefreshTrigger } from "./auth.js";
-import { buildStartArgs, type ClientMetadata, type Endpoints } from "./metadata.js";
+import { buildStartArgs, type ClientMetadata, type Endpoints, handshakeHeaders } from "./metadata.js";
 import type { MetricsSink, RawWsFrame, WebSocketFactory, WebSocketLike } from "./types.js";
 
 export const FIRST_SEQ_ID = 16385; // 0x4001, as used by the web client
@@ -211,11 +211,7 @@ export class WsConnection {
     const epoch = ++this.epoch;
     this.setState(useFast ? "CONNECTING_FAST" : "CONNECTING_COLD");
 
-    const headers = {
-      Cookie: this.deps.auth.cookieHeader(),
-      Origin: this.deps.metadata.origin,
-      "User-Agent": this.deps.metadata.userAgent,
-    };
+    const headers = handshakeHeaders(this.deps.metadata, this.deps.auth.cookieHeader());
     let ws: WebSocketLike;
     try {
       ws = this.deps.createWebSocket(url, headers);

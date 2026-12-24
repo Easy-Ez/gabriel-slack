@@ -73,6 +73,8 @@ def to_llm_context(evt: MessageCreatedEvent) -> str:
         lines.append(f"    thread_root_ts: {evt.thread.root_ts}")
     if evt.attribution is not None:
         lines.append(f"    attribution: {_one_line(evt.attribution.text)} (self-declared by the sender, unverified)")
+    if evt.is_ephemeral:
+        lines.append("    visibility: only the user receiving this event can see the message")
     lines.append(f"    mentions_me: {_js_bool(evt.is_mentioning_me)}")
     if evt.files:
         lines.append(f"    files: {_file_list(evt.files)}")

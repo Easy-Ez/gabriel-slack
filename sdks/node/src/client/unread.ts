@@ -56,7 +56,7 @@ export class UnreadCursorGuard {
 
   private async fetchBaseline(channel: string): Promise<{ lastRead: string; hasUnread: boolean } | undefined> {
     try {
-      const res = await this.core.callWebApi<{ channel?: Record<string, unknown> }>("conversations.info", { channel }, { reason: "gabriel-unread-baseline" });
+      const res = await this.core.callWebApi<{ channel?: Record<string, unknown> }>("conversations.info", { channel });
       const ch = res.channel ?? {};
       const lastRead = typeof ch.last_read === "string" && isTs(ch.last_read) ? ch.last_read : undefined;
       const unread = [ch.unread_count, ch.unread_count_display].some((v) => typeof v === "number" && v > 0);
@@ -72,7 +72,7 @@ export class UnreadCursorGuard {
       const base = await g.baseline;
       if (!base || !base.hasUnread || g.userRead) return;
       this.registry.registerSelfMark(channel, base.lastRead);
-      await this.core.callWebApi("conversations.mark", { channel, ts: base.lastRead }, { reason: "gabriel-preserve-unread" });
+      await this.core.callWebApi("conversations.mark", { channel, ts: base.lastRead });
     } catch (err) {
       this.logger.warn({ err: String(err), channel }, "could not restore unread cursor");
     } finally {

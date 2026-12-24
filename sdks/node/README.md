@@ -172,6 +172,8 @@ Key fields of `message.created`: `ts`, `channel {id,name,isPrivate,isIm,isMpim}`
 messages, never part of `markdown`),
 `thread {rootTs,isReply,broadcast} | null`, `isThreadReply`, `threadTs`, `mentions[]`,
 `mentionReasons`, `isMentioningMe`, `files[]`, `delivery` (`realtime` | `backfill`), `raw`.
+`isEphemeral` is `true` on messages only you can see; Slack does not store them, so `ctx.reply()`,
+`ctx.replyStream()` and `ctx.react()` reject them with `INVALID_STATE`.
 `message.updated` carries `currentLinkPreviews`; Slack often adds a preview a few seconds after the
 message, as a `message.updated` whose `currentMarkdown` did not change.
 
@@ -357,6 +359,11 @@ the same block: treat it as a display hint, never as proof of who wrote a messag
   watermark is not read. `recovery.watchedThreadsMaxAgeMs` (default none) drops threads you posted
   in or subscribed to once they have been idle that long, so the list stops growing towards
   `watchedThreadsLimit` with threads that went quiet.
+* **Edits and deletions while disconnected** — a cold reconnect, restart or overflow recovery also
+  reads the last `recovery.recentMessagesLimit` delivered messages again (default 200, at most 1000,
+  `0` turns it off). What changed arrives as `message.updated` / `message.deleted` with
+  `delivery: "backfill"` and without the previous content, counted in
+  `connection.gap.updatesRecovered`. The state store keeps timestamps only, never content.
 * **Extra threads on a cold start**: replies in old threads you never took part in are invisible to
   recovery (not in channel history, not watched), and Slack cannot list which old threads got new
   replies. If your application knows (e.g. from its own records), return them from
@@ -456,7 +463,7 @@ new GabrielClient({
   recovery: { maxPagesPerChannel: 10, watchedThreadsLimit: 100, watchedThreadsMaxAgeMs: undefined,
               maxExplicitThreadWatches: 500, threadReplyGraceMs: 2_000, resyncBufferLimit: 10_000,
               extraThreads: undefined, maxExtraThreads: 200, extraThreadsTimeoutMs: 5_000,
-              maxConcurrentReads: 3 },
+              maxConcurrentReads: 3, recentMessagesLimit: 200 },
   stateStore: new FileStateStore({ dir: "/var/lib/my-agent/gabriel" }),
   logger: consoleLogger("info"),        // any pino-style { debug, info, warn, error }(obj, msg)
   metrics: { increment(name, labels) {}, observe(name, value, labels) {} },

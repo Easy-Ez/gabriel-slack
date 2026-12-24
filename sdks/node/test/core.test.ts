@@ -3,6 +3,7 @@ import { GabrielCore } from "../src/core/core.js";
 import { describeNonJson, isSafeToRetry } from "../src/core/http.js";
 import { transportDetail, type GabrielError } from "../src/errors.js";
 import { FIRST_SEQ_ID } from "../src/core/ws.js";
+import { DEFAULT_CLIENT_METADATA, apiHeaders, resolveMetadata } from "../src/core/metadata.js";
 import { COOKIE, ENDPOINTS, FakeSlack, TEAM, tick, until } from "./harness.js";
 
 function makeCore(slack: FakeSlack) {
@@ -197,6 +198,57 @@ describe("auth + http", () => {
     const core = makeCore(slack);
     await core.initialize();
     await expect(core.http.fetchAuthenticated("https://evil.example.com/x", { method: "GET" })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+  });
+});
+
+describe("request shape of the web client", () => {
+  it("sends its query, form, headers and handshake, and counts retries", async () => {
+    const slack = new FakeSlack();
+    slack.on("client.counts", (_f, n) => (n === 1 ? new Response("", { status: 502 }) : { ok: true }));
+    const seen: Array<{ url: URL; headers: Headers }> = [];
+    const core = new GabrielCore({
+      auth: { cookieD: COOKIE },
+      endpoints: ENDPOINTS,
+      fetch: ((url: string, init?: RequestInit) => {
+        seen.push({ url: new URL(url), headers: new Headers(init?.headers) });
+        return slack.fetch(url, init);
+      }) as typeof fetch,
+      createWebSocket: slack.createWebSocket,
+    });
+    cores.push(core);
+    await core.connect();
+    await until(() => core.ws.isConnected());
+    seen.length = 0;
+    await core.callWebApi("client.counts");
+    await core.callWebApi("reactions.add", {}, { reason: "unit-test" });
+    await core.callEdgeApi("users/info", { updated_ids: {} });
+    const [first, second, , edge] = seen as [(typeof seen)[0], (typeof seen)[0], unknown, (typeof seen)[0]];
+    expect([...first.url.searchParams.keys()]).toEqual([
+      "_x_id", "_x_gantry", "_x_desktop_ia", "_x_ia_version", "slack_route", "_x_version_ts", "_x_background", "_x_frontend_build_type", "_x_num_retries",
+    ]);
+    expect(first.url.searchParams.get("_x_id")).toMatch(new RegExp(`^${DEFAULT_CLIENT_METADATA.buildId}-\\d+\\.\\d{3}$`));
+    expect(first.url.searchParams.get("_x_version_ts")).toBe(DEFAULT_CLIENT_METADATA.agentVersion);
+    expect([first, second].map((r) => r.url.searchParams.get("_x_num_retries"))).toEqual(["0", "1"]);
+    expect(Object.keys(slack.callsTo("client.counts")[1]!.fields)).toEqual(["token", "_x_mode", "_x_app_name", "_x_sonic"]);
+    expect(Object.keys(slack.callsTo("reactions.add")[0]!.fields)).toEqual(["token", "_x_reason", "_x_mode", "_x_app_name", "_x_sonic"]);
+    expect(edge.headers.get("content-type")).toBe("text/plain;charset=UTF-8");
+    for (const { headers } of [first, edge]) {
+      expect(headers.get("sec-fetch-site")).toBe("same-site");
+      expect(headers.get("sec-ch-ua")).toContain('v="158"');
+      expect(headers.get("user-agent")).toContain("Chrome/158.");
+    }
+    const handshake = Object.keys(slack.socket.headers).map((h) => h.toLowerCase());
+    expect(handshake).toEqual(expect.arrayContaining(["cache-control", "pragma", "accept-language"]));
+    expect(handshake.filter((h) => h.startsWith("sec-"))).toEqual([]);
+  });
+
+  it("does not mix two browsers or builds when metadata is overridden", () => {
+    const m = resolveMetadata({ userAgent: "Mozilla/5.0 Test" });
+    expect(m.buildId).toBe(DEFAULT_CLIENT_METADATA.buildId);
+    expect(Object.keys(apiHeaders(m, "d=x")).filter((h) => /^sec-ch-ua/i.test(h))).toEqual([]);
+    expect(resolveMetadata({ agentVersion: "1" }).buildId).toBeUndefined();
+    expect(resolveMetadata({ agentVersion: "1", buildId: "abcd1234" }).buildId).toBe("abcd1234");
+    expect(resolveMetadata()).toEqual(DEFAULT_CLIENT_METADATA);
   });
 });
 

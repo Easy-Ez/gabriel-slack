@@ -473,6 +473,10 @@
             "$ref": "#/$defs/LinkPreview"
           }
         },
+        "isEphemeral": {
+          "const": true,
+          "description": "Only the signed-in user can see the message; absent otherwise (spec/behavior.md §6.6)."
+        },
         "subtype": {
           "type": "string"
         },
@@ -543,6 +547,14 @@
         "threadTs": {
           "$ref": "#/$defs/Ts"
         },
+        "delivery": {
+          "const": "backfill",
+          "description": "Found by a recovery (spec/behavior.md §10.4); absent otherwise."
+        },
+        "isEphemeral": {
+          "const": true,
+          "description": "Only the signed-in user can see the message; absent otherwise (spec/behavior.md §6.6)."
+        },
         "raw": {}
       },
       "required": [
@@ -577,6 +589,10 @@
         "previousMessage": {},
         "threadTs": {
           "$ref": "#/$defs/Ts"
+        },
+        "delivery": {
+          "const": "backfill",
+          "description": "Found by a recovery (spec/behavior.md §10.4); absent otherwise."
         }
       },
       "required": [
@@ -1409,6 +1425,10 @@
         },
         "recoveredCount": {
           "type": "integer"
+        },
+        "updatesRecovered": {
+          "type": "integer",
+          "description": "Edits and deletions of earlier messages delivered by the recovery (spec/behavior.md §10.4); absent when none."
         },
         "channelsRecovered": {
           "type": "array",
