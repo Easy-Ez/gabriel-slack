@@ -6,6 +6,8 @@ All notable changes to the Python SDK are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-24
+
 ### Added
 - Edits and deletions made while disconnected (spec §10.4). A cold reconnect, a restart with a persistent
   state store and an overflow recovery read the last `RecoveryOptions.recent_messages_limit` delivered messages again
