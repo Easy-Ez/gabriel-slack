@@ -7,7 +7,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from ..core.types import RequestOpts
 from ..util.logger import Logger
 from ..util.validate import compare_ts, is_ts
 
@@ -82,9 +81,7 @@ class UnreadCursorGuard:
 
     async def _fetch_baseline(self, channel: str) -> _Baseline | None:
         try:
-            res = await self._core.call_web_api(
-                "conversations.info", {"channel": channel}, RequestOpts(reason="gabriel-unread-baseline")
-            )
+            res = await self._core.call_web_api("conversations.info", {"channel": channel})
             ch = res.get("channel") or {}
             last_read = ch.get("last_read")
             last_read = last_read if is_ts(last_read) else None
@@ -106,7 +103,6 @@ class UnreadCursorGuard:
             await self._core.call_web_api(
                 "conversations.mark",
                 {"channel": channel, "ts": base.last_read},
-                RequestOpts(reason="gabriel-preserve-unread"),
             )
         except Exception as err:
             self._logger.warn({"err": str(err), "channel": channel}, "could not restore unread cursor")

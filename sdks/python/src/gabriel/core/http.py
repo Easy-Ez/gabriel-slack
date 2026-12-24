@@ -29,7 +29,7 @@ from ..util.aio import AbortSignal, full_jitter_delay, race_signal, sleep
 from ..util.logger import Logger, silent_logger
 from .auth import AuthManager, WorkspaceSession
 from .dbsc import challenge_from
-from .metadata import ClientMetadata, Endpoints
+from .metadata import ClientMetadata, Endpoints, api_headers
 from .types import MetricsSink, RequestOpts, noop_metrics
 
 DEFAULT_WEB_API_TIMEOUT = 15.0
@@ -204,8 +204,9 @@ def is_trusted_host(url: str, endpoints: Endpoints) -> bool:
     return is_slack_host(url)
 
 
-def _x_id() -> str:
-    return f"{secrets.token_hex(4)}-{time.time():.3f}"
+def _x_id(build_id: str | None) -> str:
+    """The web client's request ID: its build ID (not a random value) and the time in seconds."""
+    return f"{build_id or 'noversion'}-{time.time():.3f}"
 
 
 @dataclass(slots=True)
@@ -265,13 +266,19 @@ class HttpEngine:
         else:
             safe = is_safe_to_retry(method, fields)
 
-        def build(session: WorkspaceSession) -> _Built:
+        def build(session: WorkspaceSession, attempt: int) -> _Built:
             query = urlencode(
+                # Names, values and order of the web client. ``_x_background``: no window has the focus.
                 {
-                    "_x_id": _x_id(),
+                    "_x_id": _x_id(self._metadata.build_id),
+                    "_x_gantry": "true",
+                    "_x_desktop_ia": "4",
+                    "_x_ia_version": "ia4",
                     "slack_route": session.team_id,
                     "_x_version_ts": self._metadata.agent_version,
-                    "_x_gantry": "true",
+                    "_x_background": "true",
+                    "_x_frontend_build_type": "current",
+                    "_x_num_retries": str(attempt),
                 }
             )
             url = f"{urljoin(session.api_base, f'api/{method}')}?{query}"
@@ -281,12 +288,13 @@ class HttpEngine:
                 encoded = encode_field(v)
                 if encoded is not None:
                     form[k] = encoded
-            form["_x_reason"] = opts.reason if opts.reason is not None else "gabriel-sdk"
+            if opts.reason:
+                form["_x_reason"] = opts.reason
             form["_x_mode"] = "online"
-            form["_x_sonic"] = "true"
             form["_x_app_name"] = "client"
+            form["_x_sonic"] = "true"
             body, content_type = encode_multipart(form)
-            return _Built(url, {**self._headers(session), "Content-Type": content_type}, body)
+            return _Built(url, {**self._api_headers(), "Content-Type": content_type}, body)
 
         return await self._execute(f"web:{method}", method, safe, opts, DEFAULT_WEB_API_TIMEOUT, build)
 
@@ -300,11 +308,11 @@ class HttpEngine:
         opts = opts or RequestOpts()
         safe = opts.retry != "none"
 
-        def build(session: WorkspaceSession) -> _Built:
-            query = urlencode({"_x_app_name": "client", "_x_num_retries": "0"})
+        def build(session: WorkspaceSession, attempt: int) -> _Built:
+            query = urlencode({"_x_app_name": "client", "_x_num_retries": str(attempt)})
             url = f"{urljoin(self._endpoints.edge_api_base, f'{session.team_id}/{endpoint}')}?{query}"
             body = to_json({"token": session.token, **payload}).encode("utf-8")
-            return _Built(url, {**self._headers(session), "Content-Type": "application/json"}, body)
+            return _Built(url, {**self._api_headers(), "Content-Type": "text/plain;charset=UTF-8"}, body)
 
         return await self._execute(f"edge:{endpoint}", endpoint, safe, opts, DEFAULT_EDGE_API_TIMEOUT, build)
 
@@ -332,7 +340,7 @@ class HttpEngine:
                 "INVALID_ARGUMENT", f"refusing to send session credentials to non-Slack host {urlsplit(url).hostname}"
             )
         session = self._auth.current()
-        merged = {**self._headers(session), **(headers or {})}
+        merged = {**self._file_headers(), **(headers or {})}
         if bearer:
             merged["Authorization"] = f"Bearer {session.token}"
         request = self._client.build_request(method, url, headers=merged, content=content, timeout=timeout)
@@ -350,7 +358,10 @@ class HttpEngine:
                 raise cancelled_error(signal.reason) from err
             raise GabrielError("NETWORK_TIMEOUT", f"request to {urlsplit(url).hostname} failed", cause=err) from err
 
-    def _headers(self, session: WorkspaceSession) -> dict[str, str]:
+    def _api_headers(self) -> dict[str, str]:
+        return api_headers(self._metadata, self._auth.cookie_header())
+
+    def _file_headers(self) -> dict[str, str]:
         return {
             "Cookie": self._auth.cookie_header(),
             "Origin": self._metadata.origin,
@@ -370,7 +381,7 @@ class HttpEngine:
         safe: bool,
         opts: RequestOpts,
         default_timeout: float,
-        build: Callable[[WorkspaceSession], _Built],
+        build: Callable[[WorkspaceSession, int], _Built],
     ) -> dict[str, Any]:
         signal = opts.signal
         attempt = 0
@@ -390,7 +401,7 @@ class HttpEngine:
             await self._wait_cooldown(bucket, signal)
             session = self._auth.current()
             binding_version = self._auth.binding_version
-            built = build(session)
+            built = build(session, attempt)
             if not is_trusted_host(built.url, self._endpoints):
                 raise GabrielError("INVALID_ARGUMENT", f"refusing to send session credentials to {_host(built.url)}")
             started = self._now()

@@ -586,7 +586,7 @@ async def _latest_replies(
                     "org_wide_aware": True,
                     "cached_latest_updates": "{}",
                 },
-                RequestOpts(reason="gabriel-gap-recovery"),
+                RequestOpts(reason="messages-ufm"),
             )
             res = await gate.run(call)
             data = res.get("messages_data")
@@ -647,6 +647,7 @@ async def recover_gap(
     logger: Logger,
     extra_threads: ExtraThreadSelection | None = None,
     max_concurrent_reads: int = DEFAULT_RECOVERY_CONCURRENCY,
+    gate: ReadGate | None = None,
 ) -> RecoveryResult:
     """Gap recovery.
 
@@ -654,7 +655,8 @@ async def recover_gap(
     messages, plus direct ``conversations.replies`` for watched threads (plain thread replies
     never appear in channel history) and extra threads. Threads whose root reports no reply newer
     than the watermark (``messages.list``) are not read. Every read goes through one pool of
-    ``max_concurrent_reads`` slots; results are assembled in the order of a sequential recovery.
+    ``max_concurrent_reads`` slots (or ``gate``, shared with other reads); results are assembled in
+    the order of a sequential recovery.
     """
     frames: list[RawWsFrame] = []
     untracked: set[int] = set()
@@ -665,13 +667,15 @@ async def recover_gap(
     extra = extra_threads or ExtraThreadSelection([])
     if not tracked and not extra.threads:
         return RecoveryResult(frames, gap, untracked)
-    gate = ReadGate(normalize_recovery_concurrency(max_concurrent_reads))
+    gate = gate or ReadGate(normalize_recovery_concurrency(max_concurrent_reads))
 
     latest_by_channel: dict[str, str] = {}
     if tracked:
         try:
             counts = await gate.run(
-                functools.partial(core.call_web_api, "client.counts", {}, RequestOpts(reason="gabriel-gap-recovery"))
+                functools.partial(
+                    core.call_web_api, "client.counts", {}, RequestOpts(reason="fetchClientCountsOnConnect")
+                )
             )
             for group in ("channels", "mpims", "ims"):
                 for c in counts.get(group) or []:

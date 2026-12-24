@@ -93,11 +93,25 @@ answered, or fails, stays an ordinary session that works with `d` alone. SDKs MU
 
 ## 4. HTTP
 
-* Web API: `POST https://{domain}.slack.com/api/{method}`, `multipart/form-data`, fields
-  `token`, `_x_reason`, `_x_mode=online`, `_x_sonic=true`, `_x_app_name=client`; objects are
-  JSON-encoded. Default timeout **15 s**.
-* EdgeAPI: `POST https://edgeapi.slack.com/cache/{teamId}/{endpoint}`, JSON body including
-  `token`. Default timeout **10 s**. Batch lookups carry at most **100** IDs.
+* Web API: `POST https://{domain}.slack.com/api/{method}`, `multipart/form-data`, fields in this
+  order: `token`, the method's own, `_x_reason`, `_x_mode=online`, `_x_app_name=client`,
+  `_x_sonic=true`; objects are JSON-encoded. Default timeout **15 s**. `_x_reason` is a value the web
+  client uses for the same purpose; when there is none it is omitted, never invented.
+* Web API query, in this order: `_x_id` (`{buildId}-{seconds with 3 decimals}`), `_x_gantry=true`,
+  `_x_desktop_ia=4`, `_x_ia_version=ia4`, `slack_route={teamId}`, `_x_version_ts={agentVersion}`,
+  `_x_background=true` (the client has no focused window), `_x_frontend_build_type=current`,
+  `_x_num_retries` (0 for the first attempt).
+* EdgeAPI: `POST https://edgeapi.slack.com/cache/{teamId}/{endpoint}?_x_app_name=client&_x_num_retries=…`,
+  JSON body including `token`, sent as `Content-Type: text/plain;charset=UTF-8`. Default timeout
+  **10 s**. Batch lookups carry at most **100** IDs.
+* Headers of both: `Accept: */*`, `Accept-Language`, `Cookie`, `Origin`, `Priority: u=1, i`,
+  `Sec-Ch-Ua`, `Sec-Ch-Ua-Mobile`, `Sec-Ch-Ua-Platform`, `Sec-Fetch-Dest: empty`,
+  `Sec-Fetch-Mode: cors`, `Sec-Fetch-Site: same-site`, `User-Agent`.
+* `userAgent` and the `Sec-Ch-Ua*` values describe one browser, `agentVersion` and `buildId` one web
+  client build. An override of `userAgent` alone drops the `Sec-Ch-Ua*` headers; an override of
+  `agentVersion` alone makes the `_x_id` prefix `noversion`.
+* The SDK MUST NOT send values that describe a real device or window it does not have: the web
+  client's browser fingerprint (`fp`) and window state checks (`_x_fg_*`) are left out.
 * HTTP 429: honor `Retry-After`; the cool-down is shared by every caller of the same method.
   Concurrent 429s of one method keep the latest end; a request waiting for the cool-down checks
   again when it wakes, so requests already in flight and requests still queued resume together
@@ -121,7 +135,8 @@ answered, or fails, stays an ordinary session that works with `d` alone. SDKs MU
 
 `wss://wss-primary.slack.com/?token=…&sync_desync=1&slack_client=desktop&start_args=…&no_query_on_subscribe=1&flannel=3&lazy_channels=1&gateway_server={teamId}-1&batch_presence_aware=1`
 with headers `Cookie: d=…` (plus the bound cookie of a device-bound session, §3.1),
-`Origin: https://app.slack.com`, `User-Agent: <browser>`.
+`Origin: https://app.slack.com`, `User-Agent: <browser>`, `Accept-Encoding`, `Accept-Language`,
+`Cache-Control: no-cache` and `Pragma: no-cache`; no `Sec-Ch-Ua*` or `Sec-Fetch-*` headers.
 
 ### 5.2 State machine
 
@@ -146,6 +161,8 @@ any → BACKOFF → DISCONNECTED            any → CREDENTIAL_REFRESH → DISCO
   `backend_overloaded`, `unknown` delay the next attempt by `retry_after` (default 30 s);
   `service not available` before `hello` is checked against the device binding (§3.1) and
   otherwise treated as an outage (backoff).
+* The clock behind the dead-peer check and the ticket lifetime MUST keep running while the computer
+  sleeps, so that both have expired after a long sleep instead of continuing where they stopped.
 * Backoff: full jitter, base **1 s**, cap **60 s**, reset after reaching READY.
 * `hello.fast_reconnect === true` means the gateway replays frames missed while
   disconnected (measured up to 150 s). Cold connections replay nothing. **Neither keeps
@@ -294,6 +311,19 @@ Forwarded files are never part of the message's own `files`.
 * The formatted transcript of a thread gives each ordinary preview one line without its text. A
   forwarded message follows the sender's own words as `[forwarded message from <author> <url>]:`
   (`[forwarded message <url>]:` without an author), then its full text and its file names, indented.
+
+### 6.6 Ephemeral messages
+
+A `message` frame with `is_ephemeral: true` is visible to the signed-in user only ("Only visible to
+you"). Slack does not store it: it never appears in the history and cannot be read again.
+
+* It is delivered as `message.created` with `isEphemeral: true` (`message.updated` when it is
+  edited); the field is absent on every other message.
+* It moves no watermark (§10), is not among the recent messages of §10.4, and its `ts` is not
+  recorded as a thread root.
+* Nobody else can see it, so nothing can be attached to it: `ctx.reply()`, `ctx.replyStream()` and
+  `ctx.react()` in its handler fail with `INVALID_STATE`. `chat.send()` to the channel still works.
+* The LLM context (`toLLMContext()`) says that only the user can see the message.
 
 ## 7. Subscriptions
 
@@ -527,6 +557,7 @@ the share message's `client_msg_id` (§8).
   A thread without that signal (root not returned, no `latest_reply`, failed call) is read as
   before; a failed check is logged at `warn` and never makes the recovery fail.
 * The application may name extra threads to read once during a blocking recovery (§10.3).
+* A blocking recovery also looks for edits and deletions of earlier messages (§10.4).
 * `connection.gap.recovered === false` lists every unrecovered range with a reason.
 * A thread that no longer exists has nothing to recover. Slack answers `thread_not_found` once the
   root and every reply are deleted (while replies remain, the root is returned as a tombstone and
@@ -647,6 +678,35 @@ list (or a promise of one) of `{ channel, threadTs, after }`:
   read in `unrecovered` (`channel`, `threadTs`, `fromTs = after`, `reason`), and their replies count
   towards `recoveredCount`. A thread deleted as a whole (`thread_not_found`) is not a failed read
   (§10). A gap that is only truncated is still reported.
+
+### 10.4 Edits and deletions made while disconnected
+
+Watermarks find new messages only. To find out what happened to earlier ones, the SDK remembers the
+last `recentMessagesLimit` (Python `recent_messages_limit`; default **200**, integers **0–1000**,
+`0` turns this off) messages it delivered as `message.created`: channel, `ts`, the `edited.ts` last
+seen, and Slack's opaque version — never content. The list is persisted with the watermarks.
+
+* Every blocking recovery (`cold_resync`, `overflow`) reads them again with `messages.list` (§10.2
+  batching), in the recovery's read pool. `fast_reconnect_reconcile` does not: the gateway replays
+  the frames.
+* `cached_latest_updates` is one flat object `{ [ts]: version }` per call, also across channels;
+  the version of a message without one is its `ts`. Slack answers with
+  `messages_data[channel] = { messages, latest_updates, unchanged_messages }`: messages whose version
+  still matches are only listed in `unchanged_messages`; the others come back whole, with their
+  version in `latest_updates[ts]`.
+* The version also moves for reactions, replies and previews. Only a message whose `edited.ts` is newer
+  than the one remembered counts as edited → `message.updated` with `delivery: "backfill"` and
+  `editedAt = edited.ts`, without `previousMarkdown`. `edited.ts` has a resolution of one second.
+* A message that is a `tombstone`, or that is in neither list although Slack returned both lists for its
+  channel, is deleted → `message.deleted` with `delivery: "backfill"`, without `previousMessage`.
+  Handlers still running for it are cancelled (§6.3). When Slack returns no lists for the channel
+  (e.g. the user left it), nothing is concluded.
+* These events are delivered in order of `edited.ts` / deleted `ts`, before the recovered messages.
+  An edit or deletion that already arrived in realtime is not delivered again, unless its event was
+  dropped (overflow, shutdown) before a handler got it.
+* `connection.gap.updatesRecovered` counts them (absent when 0); `recoveredCount` does not include
+  them. A gap with only such events is reported too.
+* A failed read is logged at `warn`; it changes neither `recovered` nor `unrecovered`.
 
 ## 11. Sandbox
 

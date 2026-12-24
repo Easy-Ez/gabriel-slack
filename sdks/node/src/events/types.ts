@@ -125,6 +125,12 @@ export interface MessageCreatedEvent extends BaseEvent {
   files: FileRef[];
   /** Link previews (unfurls) attached to the message, in attachment order; empty when none. */
   linkPreviews: LinkPreview[];
+  /**
+   * `true` when only the signed-in user can see the message ("Only visible to you"); absent
+   * otherwise. Slack keeps no such message: it is not in the history, has no thread, and
+   * `ctx.reply()` / `ctx.react()` reject it (spec §6.6).
+   */
+  isEphemeral?: true;
   /** Raw message subtype (`file_share`, `thread_broadcast`, `bot_message`, …) if any. */
   subtype?: string;
   raw: unknown;
@@ -150,6 +156,10 @@ export interface MessageUpdatedEvent extends BaseEvent {
   attribution?: MessageAttribution;
   editedAt: string;
   threadTs?: string;
+  /** `"backfill"` when the edit was made while disconnected and found by a recovery (spec §10.4); absent otherwise. */
+  delivery?: "backfill";
+  /** `true` when only the signed-in user can see the message; absent otherwise. */
+  isEphemeral?: true;
   raw: unknown;
 }
 
@@ -159,6 +169,8 @@ export interface MessageDeletedEvent extends BaseEvent {
   channel: ChannelRef;
   previousMessage?: unknown;
   threadTs?: string;
+  /** `"backfill"` when the message was deleted while disconnected and a recovery noticed (spec §10.4); absent otherwise. */
+  delivery?: "backfill";
 }
 
 export interface MessageThreadMetaUpdatedEvent extends BaseEvent {
@@ -354,7 +366,10 @@ export interface ConnectionGapEvent extends BaseEvent {
   recovered: boolean;
   fromTs?: string;
   toTs?: string;
+  /** Messages delivered by the recovery. */
   recoveredCount: number;
+  /** Edits and deletions of earlier messages delivered by the recovery (spec §10.4); absent when none. */
+  updatesRecovered?: number;
   channelsRecovered: string[];
   threadsRecovered: Array<{ channel: string; threadTs: string }>;
   truncated: boolean;

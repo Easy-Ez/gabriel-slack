@@ -4,7 +4,7 @@ import type { Logger } from "../util/logger.js";
 import { silentLogger } from "../util/logger.js";
 import { AuthManager, exchangeCookie, findTeam, type AuthEvent, type AuthOptions, type CookieExchangeResult, type WorkspaceSession } from "./auth.js";
 import { HttpEngine } from "./http.js";
-import { DEFAULT_CLIENT_METADATA, DEFAULT_ENDPOINTS, type ClientMetadata, type Endpoints } from "./metadata.js";
+import { DEFAULT_ENDPOINTS, apiHeaders, resolveMetadata, type ClientMetadata, type Endpoints } from "./metadata.js";
 import { noopMetrics, type FetchLike, type MetricsSink, type RawMessageFrame, type RawWsFrame, type RequestOpts, type WebSocketFactory, type WebSocketLike } from "./types.js";
 import { WsConnection, type HelloInfo, type WsState } from "./ws.js";
 
@@ -78,7 +78,7 @@ export class GabrielCore {
 
   constructor(opts: GabrielCoreOptions) {
     this.logger = opts.logger ?? silentLogger;
-    this.metadata = { ...DEFAULT_CLIENT_METADATA, ...opts.metadata };
+    this.metadata = resolveMetadata(opts.metadata);
     this.endpoints = { ...DEFAULT_ENDPOINTS, ...opts.endpoints };
     this.fetchImpl = opts.fetch ?? fetch;
     const metrics = opts.metrics ?? noopMetrics;
@@ -133,7 +133,7 @@ export class GabrielCore {
       // Token supplied explicitly: verify the pairing and derive identity via auth.test.
       const resp = await this.fetchImpl(new URL("api/auth.test", provisional.apiBase), {
         method: "POST",
-        headers: { Cookie: this.authManager.cookieHeader(), Origin: this.metadata.origin, "User-Agent": this.metadata.userAgent },
+        headers: apiHeaders(this.metadata, this.authManager.cookieHeader()),
         body: new URLSearchParams({ token: provisional.token }),
         signal: AbortSignal.timeout(15_000),
       });

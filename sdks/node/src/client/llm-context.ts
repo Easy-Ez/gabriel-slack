@@ -42,6 +42,7 @@ export function toLLMContext(evt: MessageCreatedEvent): string {
   ];
   if (evt.thread) lines.push(`    thread_root_ts: ${evt.thread.rootTs}`);
   if (evt.attribution) lines.push(`    attribution: ${oneLine(evt.attribution.text)} (self-declared by the sender, unverified)`);
+  if (evt.isEphemeral) lines.push(`    visibility: only the user receiving this event can see the message`);
   lines.push(`    mentions_me: ${evt.isMentioningMe}`);
   if (evt.files.length) lines.push(`    files: ${fileList(evt.files)}`);
   lines.push(`  </meta>`, `  <content>`);

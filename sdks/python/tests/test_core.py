@@ -17,6 +17,7 @@ import pytest
 from gabriel.core.auth import AuthDead, AuthEvent, AuthOptions, AuthRefreshed, WorkspaceSession
 from gabriel.core.core import GabrielCore, ProtocolDriftInfo
 from gabriel.core.http import describe_non_json, encode_multipart, is_safe_to_retry
+from gabriel.core.metadata import DEFAULT_CLIENT_METADATA, api_headers, resolve_metadata
 from gabriel.core.types import RequestOpts
 from gabriel.core.ws import FIRST_SEQ_ID, ReconnectingInfo, WsState, WsTimings
 from gabriel.errors import GabrielError, transport_detail
@@ -403,13 +404,55 @@ async def test_web_api_multipart_encoding_matches_the_web_client(slack: FakeSlac
         "n",
         "_x_reason",
         "_x_mode",
-        "_x_sonic",
         "_x_app_name",
+        "_x_sonic",
     ]
     echo = res["echo"]
     assert echo["blocks"] == '[{"type":"divider"}]'
     assert (echo["flag"], echo["n"], echo["text"], echo["_x_reason"]) == ("true", "3", "a\nb", "unit-test")
     assert (echo["_x_mode"], echo["_x_sonic"], echo["_x_app_name"]) == ("online", "true", "client")
+
+
+async def test_requests_have_the_shape_of_the_web_client(slack: FakeSlack, make_core: MakeCore) -> None:
+    captured: list[httpx.Request] = []
+    orig = slack.handle
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return await orig(request)
+
+    slack.handle = handle  # type: ignore[method-assign]
+    slack.on("client.counts", lambda _f, n: httpx.Response(502) if n == 1 else {"ok": True})
+    core = make_core(slack)
+    await core.connect()
+    await until(core.ws.is_connected)
+    captured.clear()
+    await core.call_web_api("client.counts")
+    await core.call_edge_api("users/info", {"updated_ids": {}})
+    first, second, edge = captured
+    names = "_x_id _x_gantry _x_desktop_ia _x_ia_version slack_route _x_version_ts _x_background"
+    query = parse_qs(urlsplit(str(first.url)).query)
+    assert list(query) == [*names.split(), "_x_frontend_build_type", "_x_num_retries"]
+    assert query["_x_version_ts"] == [DEFAULT_CLIENT_METADATA.agent_version]
+    assert re.fullmatch(rf"{DEFAULT_CLIENT_METADATA.build_id}-\d+\.\d{{3}}", query["_x_id"][0])
+    assert [parse_qs(urlsplit(str(r.url)).query)["_x_num_retries"] for r in (first, second)] == [["0"], ["1"]]
+    assert "_x_reason" not in slack.calls_to("client.counts")[-1].fields
+    assert edge.headers["content-type"] == "text/plain;charset=UTF-8"
+    for req in (first, edge):
+        assert req.headers["sec-fetch-site"] == "same-site"
+        assert 'v="158"' in req.headers["sec-ch-ua"] and "Chrome/158." in req.headers["user-agent"]
+    handshake = {k.lower() for k in slack.socket.headers}
+    assert {"cache-control", "pragma", "accept-language"} <= handshake
+    assert not any(k.startswith("sec-") for k in handshake)
+
+
+def test_overriding_metadata_does_not_mix_two_browsers_or_builds() -> None:
+    m = resolve_metadata({"user_agent": "Mozilla/5.0 Test"})
+    assert (m.sec_ch_ua, m.build_id) == (None, DEFAULT_CLIENT_METADATA.build_id)
+    assert not any(k.lower().startswith("sec-ch-ua") for k in api_headers(m, "d=x"))
+    assert resolve_metadata({"agent_version": "1"}).build_id is None
+    assert resolve_metadata({"agent_version": "1", "build_id": "abcd1234"}).build_id == "abcd1234"
+    assert resolve_metadata() == DEFAULT_CLIENT_METADATA
 
 
 def test_encode_multipart_format() -> None:

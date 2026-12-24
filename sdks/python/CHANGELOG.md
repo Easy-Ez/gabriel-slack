@@ -6,6 +6,30 @@ All notable changes to the Python SDK are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Edits and deletions made while disconnected (spec §10.4). A cold reconnect, a restart with a persistent
+  state store and an overflow recovery read the last `RecoveryOptions.recent_messages_limit` delivered messages again
+  (default 200, at most 1000, `0` turns it off) and deliver what changed as `message.updated` /
+  `message.deleted` with `delivery="backfill"`, without the previous content. `ConnectionGapEvent.updates_recovered`
+  counts them. Unchanged messages cost only their timestamp. The state store keeps channel, timestamps
+  and versions, never content.
+- `is_ephemeral` on `message.created` / `message.updated` marks messages only the signed-in user can
+  see (spec §6.6). `to_llm_context()` says so too.
+
+### Changed
+- Web API, EdgeAPI and WebSocket requests now have the query, form fields, order and headers of the
+  current Slack web client (spec §4, §5.1), with Chrome 158 as the User-Agent. `_x_num_retries` counts
+  the attempts, and `gabriel-*` values are no longer sent as `_x_reason`. New metadata fields
+  `build_id`, `sec_ch_ua`, `sec_ch_ua_platform`: they are dropped when only the
+  `agent_version` / `user_agent` they belong to is overridden.
+- `ctx.reply()`, `ctx.reply_stream()` and `ctx.react()` on an ephemeral message fail with `INVALID_STATE`
+  instead of writing to a thread nobody else can see.
+
+### Fixed
+- Ephemeral messages no longer move the recovery watermark: they are not in the channel history.
+- After the computer slept, a dead connection is noticed at the first check and an expired fast-reconnect
+  ticket is not used: the connection clock now keeps running during sleep on macOS and Linux.
+
 ## [0.15.0] - 2026-12-22
 
 ### Added

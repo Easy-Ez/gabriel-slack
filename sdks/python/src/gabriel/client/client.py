@@ -31,6 +31,7 @@ from ..events.types import (
     ConnectionReconnectingEvent,
     LoopDetectedEvent,
     MessageCreatedEvent,
+    MessageDeletedEvent,
     MessageOtherEvent,
     MessageThreadMetaUpdatedEvent,
     MessageUpdatedEvent,
@@ -77,10 +78,12 @@ from .files import FilesApi, FilesHooks
 from .hydrator import HydrationResult, Hydrator, UsergroupRecord, to_usergroup_record
 from .origin import LoopBreaker, SelfRegistry
 from .presence import PresenceApi
+from .recheck import RecentMessages, normalize_recent_limit, recheck_recent
 from .recovery import (
     ExtraThreadsContext,
     ExtraThreadSelection,
     ExtraThreadsProvider,
+    ReadGate,
     ThreadWatermark,
     WatermarkTracker,
     fetch_thread_replies,
@@ -178,6 +181,11 @@ class RecoveryOptions:
     #: values finish sooner but reach Slack's per-method rate limits sooner; 429 answers are waited
     #: out and retried (spec/behavior.md §4).
     max_concurrent_reads: int = 3
+    #: How many of the last delivered messages a blocking recovery reads again to find edits and
+    #: deletions made while disconnected (default 200, at most 1000, 0 turns it off). They arrive as
+    #: ``message.updated`` / ``message.deleted`` with ``delivery="backfill"``. Only timestamps are
+    #: kept in the state store, never content (spec/behavior.md §10.4).
+    recent_messages_limit: int = 200
 
 
 @dataclass(kw_only=True, slots=True)
@@ -278,6 +286,12 @@ class EventContextImpl:
 
     def _assert_writable(self) -> None:
         assert_writable(self._writes_cancelled() or self.signal.aborted)
+        if getattr(self._evt, "is_ephemeral", None):
+            raise GabrielError(
+                "INVALID_STATE",
+                "only you can see this message: it cannot be replied to or reacted to; "
+                "use client.chat.send() to post in the channel",
+            )
 
     async def reply(
         self,
@@ -510,6 +524,12 @@ class GabrielClient:
             r.max_explicit_thread_watches,
             watched_threads_max_age=r.watched_threads_max_age,
         )
+        self._recent = RecentMessages(
+            self._store,
+            lambda: self.core.session.team_id,
+            normalize_recent_limit(r.recent_messages_limit),
+            self._logger,
+        )
         self._unread = UnreadCursorGuard(self.core, self._registry, self._logger)
         self._waits = WaitRegistry()
 
@@ -685,6 +705,7 @@ class GabrielClient:
             self._started = False
             raise
         await self._marks.load()
+        await self._recent.load()
         self._marks_loaded = True
         if self._preload_usergroups:
             # Wait at most 5 s, but let a slow usergroups.list finish in the background.
@@ -743,6 +764,10 @@ class GabrielClient:
             await self._marks.flush()
         except Exception as err:
             self._logger.warn({"err": str(err)}, "watermark flush failed")
+        try:
+            await self._recent.flush()
+        except Exception as err:
+            self._logger.warn({"err": str(err)}, "recent-message flush failed")
         try:
             await self._store.close()
         except Exception:
@@ -999,6 +1024,7 @@ class GabrielClient:
             # Control-plane bypass: cancel in-flight work for the deleted message immediately.
             deleted_ts = frame.get("deleted_ts") if isinstance(frame.get("deleted_ts"), str) else frame.get("ts")
             if isinstance(deleted_ts, str):
+                self._recent.remove(channel, deleted_ts)
                 for c in list(self._inflight_by_ts.get(f"{channel}:{deleted_ts}", ())):
                     c.abort(cancelled_error("message_deleted"))
                 self.chat.note_deleted(deleted_ts)
@@ -1006,6 +1032,11 @@ class GabrielClient:
         msg = frame.get("message") if subtype == "message_changed" else frame
         if not isinstance(msg, dict):
             msg = {}
+        if msg.get("is_ephemeral") is True:
+            return  # not a stored message: no thread, no echo, nothing to read again
+        if subtype == "message_changed" and channel:
+            # At arrival, not at dispatch: a recovery running now must not deliver the same edit again.
+            self._recent.note_edit(channel, msg)
         ts = msg.get("ts") if isinstance(msg.get("ts"), str) else None
         if ts:
             thread_ts = msg.get("thread_ts")
@@ -1102,6 +1133,9 @@ class GabrielClient:
             return False
         if draft.dedupe:
             self._seen.set(event_id, True)
+        evt = draft.event
+        if isinstance(evt, MessageCreatedEvent) and draft.channel_id and not evt.is_ephemeral:
+            self._recent.add(draft.channel_id, evt.raw)
         self._begin(draft)
         thread_ts = self._thread_of_draft(draft)
         if self._moves_marks(draft):
@@ -1145,6 +1179,15 @@ class GabrielClient:
         self._inflight_events = max(0, self._inflight_events - 1)
         return True
 
+    def _note_dropped_update(self, draft: Draft) -> None:
+        evt = draft.event
+        if not draft.channel_id:
+            return
+        if isinstance(evt, MessageDeletedEvent):
+            self._recent.missed(draft.channel_id, evt.deleted_ts)
+        elif isinstance(evt, MessageUpdatedEvent) and not evt.is_ephemeral:
+            self._recent.missed(draft.channel_id, evt.ts)
+
     def _overflow(self, draft: Draft) -> None:
         self._metrics.increment("events_dropped_total", {"type": draft.event.type})
         if self._moves_marks(draft):
@@ -1152,6 +1195,7 @@ class GabrielClient:
             self._marks.pin(
                 draft.channel_id, draft.created_ts, self._thread_of_draft(draft), id(draft) in self._thread_only
             )
+        self._note_dropped_update(draft)
         self._seen.delete(draft.event.event_id)
         self._settle(draft)
         self._emit_guard(
@@ -1178,6 +1222,7 @@ class GabrielClient:
                 self._marks.pin(
                     draft.channel_id, draft.created_ts, self._thread_of_draft(draft), id(draft) in self._thread_only
                 )
+            self._note_dropped_update(draft)
             self._forget(draft)
             self._settle(draft)
             return
@@ -1675,15 +1720,23 @@ class GabrielClient:
             # Expired threads leave the activity list first, so an extra thread is not skipped as watched.
             self._marks.expire_threads()
             extra = None if cause == "fast_reconnect_reconcile" else await self._resolve_extra_threads(cause)
-            result = await recover_gap(
+            gate = ReadGate(self._max_concurrent_reads)
+            recovering = recover_gap(
                 self.core,
                 self.channels,
                 self._marks,
                 max_pages_per_channel=self._max_pages_per_channel,
-                max_concurrent_reads=self._max_concurrent_reads,
+                gate=gate,
                 logger=self._logger,
                 extra_threads=extra,
             )
+            updates: list[RawWsFrame] = []
+            if cause == "fast_reconnect_reconcile":  # missed frames are replayed, edits included
+                result = await recovering
+            else:
+                result, updates = await asyncio.gather(
+                    recovering, recheck_recent(self.core, self._recent, gate, self._logger)
+                )
             drafts: list[Draft] = []
             for frame in result.frames:
                 draft = normalize_frame(frame, self._normalize_context("backfill"))
@@ -1692,9 +1745,18 @@ class GabrielClient:
                 if id(frame) in result.untracked:
                     self._untracked[id(draft)] = draft
                 drafts.append(draft)
+            update_drafts: list[Draft] = []
+            for frame in updates:
+                self._on_message_frame(frame)
+                draft = normalize_frame(frame, self._normalize_context("backfill"))
+                if draft is not None:
+                    update_drafts.append(draft)
             # One shared lookup for the whole batch: every draft's per-event budget starts at the
             # same instant, so a cold cache would otherwise time all of them out together.
-            await self._hydrator.preload(drafts, self._backfill_budget)
+            await self._hydrator.preload([*update_drafts, *drafts], self._backfill_budget)
+            # They concern messages older than anything recovered below.
+            for draft in update_drafts:
+                self._dispatch(draft, "backfill")
             first_buffered = next((d.created_ts for d in self._resync_buffer or [] if d.created_ts), None)
             late: list[Draft] = []
             for draft in drafts:
@@ -1712,7 +1774,7 @@ class GabrielClient:
             gap = result.gap
             for ch in gap.channels_recovered:
                 self._marks.unpin_all(ch)
-            if gap.recovered_count > 0 or not gap.recovered or gap.truncated:
+            if gap.recovered_count > 0 or update_drafts or not gap.recovered or gap.truncated:
                 self._emit_synthetic(
                     ConnectionGapEvent(
                         event_id=self._synthetic_id("connection.gap"),
@@ -1725,6 +1787,7 @@ class GabrielClient:
                         unrecovered=gap.unrecovered,
                         from_ts=gap.from_ts,
                         to_ts=gap.to_ts,
+                        updates_recovered=len(update_drafts) or None,
                     ),
                     "__connection__",
                 )

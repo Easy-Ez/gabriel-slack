@@ -33,7 +33,8 @@ import { Hydrator, toUsergroupRecord, type HydrationResult } from "./hydrator.js
 import { attachLLMContext } from "./llm-context.js";
 import { LoopBreaker, SelfRegistry } from "./origin.js";
 import { PresenceApi } from "./presence.js";
-import { WatermarkTracker, fetchThreadReplies, normalizeRecoveryConcurrency, recoverGap, selectExtraThreads, type ExtraThread } from "./recovery.js";
+import { RecentMessages, normalizeRecentLimit, recheckRecent } from "./recheck.js";
+import { WatermarkTracker, createReadGate, fetchThreadReplies, normalizeRecoveryConcurrency, recoverGap, selectExtraThreads, type ExtraThread } from "./recovery.js";
 import { ScopedClient, type ScopePolicy } from "./scope.js";
 import type { StreamController } from "./stream.js";
 import { UnreadCursorGuard } from "./unread.js";
@@ -117,6 +118,13 @@ export interface RecoveryOptions {
    * out and retried (spec/behavior.md §4).
    */
   maxConcurrentReads?: number;
+  /**
+   * How many of the last delivered messages a blocking recovery reads again to find edits and
+   * deletions made while disconnected (default 200, at most 1000, `0` turns it off). They arrive
+   * as `message.updated` / `message.deleted` with `delivery: "backfill"`. Only timestamps are kept
+   * in the state store, never content (spec/behavior.md §10.4).
+   */
+  recentMessagesLimit?: number;
 }
 
 export interface ExtraThreadsContext {
@@ -210,6 +218,7 @@ export class GabrielClient {
   private readonly executor: KeyedExecutor<Routed>;
   private readonly waits = new WaitRegistry();
   private readonly marks: WatermarkTracker;
+  private readonly recent: RecentMessages;
   private readonly unread: UnreadCursorGuard;
   private readonly handlers = new Map<string, Set<Handler<GabrielEvent>>>();
   private readonly middlewares: Middleware[] = [];
@@ -323,6 +332,7 @@ export class GabrielClient {
       options.recovery?.maxExplicitThreadWatches ?? 500,
       options.recovery?.watchedThreadsMaxAgeMs !== undefined ? { watchedThreadsMaxAgeMs: options.recovery.watchedThreadsMaxAgeMs } : {},
     );
+    this.recent = new RecentMessages(this.store, () => this.core.session.teamId, normalizeRecentLimit(options.recovery?.recentMessagesLimit), this.logger);
     this.unread = new UnreadCursorGuard(this.core, this.registry, this.logger);
     this.chat = new ChatApi(
       this.core,
@@ -412,6 +422,7 @@ export class GabrielClient {
       throw err;
     }
     await this.marks.load();
+    await this.recent.load();
     this.marksLoaded = true;
     if (this.preloadUsergroups) {
       await withTimeout(this.hydrator.preloadUsergroups(), 5_000, () => undefined).catch(() => {});
@@ -447,6 +458,7 @@ export class GabrielClient {
     await this.chat.interruptAll().catch(() => {});
     await withTimeout(this.chat.drain(), 5_000, () => undefined).catch(() => {});
     await this.marks.flush().catch((err) => this.logger.warn({ err: String(err) }, "watermark flush failed"));
+    await this.recent.flush().catch((err) => this.logger.warn({ err: String(err) }, "recent-message flush failed"));
     await this.store.close().catch(() => {});
     this.presence.stop();
     this.core.disconnect();
@@ -614,13 +626,17 @@ export class GabrielClient {
       // Control-plane bypass: cancel in-flight work for the deleted message immediately.
       const deletedTs = typeof frame.deleted_ts === "string" ? frame.deleted_ts : typeof frame.ts === "string" ? frame.ts : undefined;
       if (deletedTs) {
+        this.recent.remove(channel, deletedTs);
         for (const c of this.inflightByTs.get(`${channel}:${deletedTs}`) ?? []) c.abort(cancelledError("message_deleted"));
         this.chat.noteDeleted(deletedTs);
       }
       return;
     }
     const msg = subtype === "message_changed" ? ((frame.message ?? {}) as Record<string, unknown>) : frame;
+    if (msg.is_ephemeral === true) return; // not a stored message: no thread, no echo, nothing to read again
     const ts = typeof msg.ts === "string" ? msg.ts : undefined;
+    // At arrival, not at dispatch: a recovery running now must not deliver the same edit again.
+    if (subtype === "message_changed" && channel) this.recent.noteEdit(channel, msg);
     if (ts) this.hydrator.recordThreadRoot(ts, typeof msg.thread_ts === "string" ? msg.thread_ts : null);
     const cmid = typeof msg.client_msg_id === "string" ? msg.client_msg_id : undefined;
     if (cmid && ts && msg.user === this.core.session.userId) this.chat.noteEcho(cmid, ts);
@@ -676,6 +692,9 @@ export class GabrielClient {
       return false;
     }
     if (draft.dedupe) this.seen.set(eventId, true);
+    if (draft.event.type === "message.created" && draft.channelId && !draft.event.isEphemeral) {
+      this.recent.add(draft.channelId, draft.event.raw as Record<string, unknown>);
+    }
     this.inflightEvents++;
     const threadTs = this.threadOfDraft(draft);
     if (this.movesMarks(draft)) this.marks.begin(draft.channelId, draft.createdTs, threadTs, this.threadOnlyDrafts.has(draft));
@@ -712,9 +731,16 @@ export class GabrielClient {
     return evt.thread?.rootTs;
   }
 
+  private noteDroppedUpdate({ event, channelId }: Draft): void {
+    if (!channelId) return;
+    if (event.type === "message.deleted") this.recent.missed(channelId, event.deletedTs);
+    if (event.type === "message.updated" && !event.isEphemeral) this.recent.missed(channelId, event.ts);
+  }
+
   private overflow(draft: Draft): void {
     this.metrics.increment("events_dropped_total", { type: draft.event.type });
     if (this.movesMarks(draft)) this.marks.pin(draft.channelId, draft.createdTs, this.threadOfDraft(draft), this.threadOnlyDrafts.has(draft));
+    this.noteDroppedUpdate(draft);
     this.seen.delete(draft.event.eventId);
     this.settle(draft);
     this.emitGuard({
@@ -737,6 +763,7 @@ export class GabrielClient {
     const evt = draft.event;
     if (this.stopping && !evt.type.startsWith("auth.") && !evt.type.startsWith("connection.")) {
       if (this.movesMarks(draft)) this.marks.pin(draft.channelId, draft.createdTs, this.threadOfDraft(draft), this.threadOnlyDrafts.has(draft));
+      this.noteDroppedUpdate(draft);
       this.completed.add(draft);
       this.inflightEvents = Math.max(0, this.inflightEvents - 1);
       this.settle(draft);
@@ -920,10 +947,16 @@ export class GabrielClient {
       return { channel: trigger.channel, ...(inThread && trigger.threadRootTs ? { threadTs: trigger.threadRootTs } : {}) };
     };
     const signal = controller.signal;
+    const assertVisible = () => {
+      if ((evt as { isEphemeral?: true }).isEphemeral) {
+        throw new GabrielError("INVALID_STATE", "only you can see this message: it cannot be replied to or reacted to; use client.chat.send() to post in the channel");
+      }
+    };
     return {
       signal,
       reply: (markdownOrOpts: string | ReplyOptions): Promise<SendResult> => {
         assertWritable(writesCancelled() || signal.aborted);
+        assertVisible();
         const o = typeof markdownOrOpts === "string" ? { markdown: markdownOrOpts } : markdownOrOpts;
         const send: SendOptions = {
           ...where(o.inThread !== false),
@@ -937,6 +970,7 @@ export class GabrielClient {
       },
       replyStream: (o = {}): Promise<StreamController> => {
         assertWritable(writesCancelled() || signal.aborted);
+        assertVisible();
         const opts: CreateStreamOptions = {
           ...where(true),
           ...(o.initialMarkdown !== undefined ? { initialMarkdown: o.initialMarkdown } : {}),
@@ -947,6 +981,7 @@ export class GabrielClient {
       },
       react: async (emoji: string): Promise<void> => {
         assertWritable(writesCancelled() || signal.aborted);
+        assertVisible();
         if (!trigger.channel || !trigger.ts) throw new GabrielError("INVALID_STATE", `${evt.type} has no message to react to`);
         await this.reactions.add({ channel: trigger.channel, ts: trigger.ts, emoji });
       },
@@ -1194,12 +1229,17 @@ export class GabrielClient {
       // Expired threads leave the activity list first, so an extra thread is not skipped as watched.
       this.marks.expireThreads();
       const extraThreads = cause === "fast_reconnect_reconcile" ? undefined : await this.resolveExtraThreads(cause);
-      const { frames, untracked, gap } = await recoverGap(this.core, this.channels, this.marks, {
-        maxPagesPerChannel: this.opts.maxPagesPerChannel,
-        maxConcurrentReads: this.opts.maxConcurrentReads,
-        logger: this.logger,
-        ...(extraThreads ? { extraThreads } : {}),
-      });
+      const gate = createReadGate(this.opts.maxConcurrentReads);
+      const [{ frames, untracked, gap }, updates] = await Promise.all([
+        recoverGap(this.core, this.channels, this.marks, {
+          maxPagesPerChannel: this.opts.maxPagesPerChannel,
+          gate,
+          logger: this.logger,
+          ...(extraThreads ? { extraThreads } : {}),
+        }),
+        // A fast reconnect replays missed frames, edits included.
+        cause === "fast_reconnect_reconcile" ? [] : recheckRecent(this.core, this.recent, gate, this.logger),
+      ]);
       const drafts: Draft[] = [];
       for (const frame of frames) {
         const draft = normalizeFrame(frame, this.normalizeContext("backfill"));
@@ -1207,10 +1247,18 @@ export class GabrielClient {
         if (untracked.has(frame)) this.untrackedDrafts.add(draft);
         drafts.push(draft);
       }
+      const updateDrafts: Draft[] = [];
+      for (const frame of updates) {
+        this.onMessageFrame(frame);
+        const draft = normalizeFrame(frame, this.normalizeContext("backfill"));
+        if (draft) updateDrafts.push(draft);
+      }
       // One shared lookup for the whole batch: every draft's per-event budget starts at the same
       // instant, so a cold cache would otherwise time all of them out together.
-      await this.hydrator.preload(drafts, this.opts.backfillBudgetMs);
+      await this.hydrator.preload([...updateDrafts, ...drafts], this.opts.backfillBudgetMs);
       const firstBuffered = this.resyncBuffer?.find((d) => d.createdTs)?.createdTs;
+      // They concern messages older than anything recovered below.
+      for (const draft of updateDrafts) this.dispatch(draft, "backfill");
       const late: Draft[] = [];
       for (const draft of drafts) {
         if (blocking && firstBuffered && draft.createdTs && compareTs(draft.createdTs, firstBuffered) >= 0) late.push(draft);
@@ -1218,7 +1266,8 @@ export class GabrielClient {
       }
       if (late.length && this.resyncBuffer) this.resyncBuffer.push(...late);
       for (const ch of gap.channelsRecovered) this.marks.unpinAll(ch);
-      if (gap.recoveredCount > 0 || !gap.recovered || gap.truncated) {
+      if (updateDrafts.length > 0) gap.updatesRecovered = updateDrafts.length;
+      if (gap.recoveredCount > 0 || updateDrafts.length > 0 || !gap.recovered || gap.truncated) {
         this.emitSynthetic({ type: "connection.gap", eventId: this.syntheticId("connection.gap"), cause, ...gap }, "__connection__");
       }
       return gap.recovered;

@@ -289,7 +289,7 @@ export class Hydrator {
     this.usergroupsTouched.clear();
     this.membershipsTouched.clear();
     const load: Promise<void> = this.core
-      .callWebApi<{ usergroups?: Obj[] }>("usergroups.list", { include_users: true }, { reason: "gabriel-usergroups" })
+      .callWebApi<{ usergroups?: Obj[] }>("usergroups.list", { include_users: true })
       .then(
         (res) => {
           // Expired while it was read: its callers get the read that replaces it.

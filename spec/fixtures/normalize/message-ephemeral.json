@@ -1,0 +1,38 @@
+{
+  "description": "Message only the signed-in user can see: marked with isEphemeral",
+  "context": {
+    "selfUserId": "U0SELF00001",
+    "mySubteams": [
+      "S0ONCALL001"
+    ],
+    "entities": {
+      "users": {
+        "U0ALICE0001": "Alice",
+        "U0SELF00001": "Me"
+      },
+      "channels": {
+        "C0GENERAL01": "general"
+      },
+      "usergroups": {
+        "S0ONCALL001": "oncall"
+      }
+    }
+  },
+  "frame": {
+    "type": "message",
+    "channel": "C0GENERAL01",
+    "user": "U0BOTUSER01",
+    "bot_id": "B0BOT000001",
+    "is_ephemeral": true,
+    "text": "Only you can see this",
+    "ts": "1800000021.000100",
+    "event_ts": "1800000021.000100"
+  },
+  "expected": {
+    "type": "message.created",
+    "eventId": "C0GENERAL01:1800000021.000100:created",
+    "isEphemeral": true,
+    "origin": "bot",
+    "markdown": "Only you can see this"
+  }
+}
