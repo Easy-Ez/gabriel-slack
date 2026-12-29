@@ -6,6 +6,8 @@ All notable changes to the Python SDK are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-29
+
 ### Added
 - Messages carry `reactions: list[MessageReaction]` (`emoji`, `count`, `users`, spec §10.2), empty when there are
   none: `HistoryMessage` (`channels.get_history` / `iterate_history` / `get_messages`, activity entries) and

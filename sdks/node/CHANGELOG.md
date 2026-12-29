@@ -6,6 +6,8 @@ All notable changes to `gabriel-slack` are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-29
+
 ### Added
 - Messages carry `reactions: MessageReaction[]` (`{ emoji, count, users }`, spec §10.2), empty when there are
   none: `HistoryMessage` (`channels.getHistory` / `iterateHistory` / `getMessages`, activity entries) and
