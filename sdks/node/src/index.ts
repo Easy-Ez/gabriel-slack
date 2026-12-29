@@ -30,6 +30,7 @@ export type {
   ProfileField,
   FileInfo,
   HistoryMessage,
+  MessageReaction,
   SearchMessageHit,
   SearchOptions,
   SearchPage,

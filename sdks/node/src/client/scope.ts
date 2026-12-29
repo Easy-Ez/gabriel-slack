@@ -60,7 +60,7 @@ export class ScopedClient {
     sendTyping(opts: { channel: string; threadTs?: string }): Promise<void>;
   };
   readonly threads: {
-    getContext(opts: { channel: string; threadTs: string; limit?: number }): Promise<ThreadContext>;
+    getContext(opts: { channel: string; threadTs: string; limit?: number; latest?: string }): Promise<ThreadContext>;
     iterateReplies(opts: { channel: string; threadTs: string; pageSize?: number }): AsyncIterable<ThreadMessage>;
   };
   readonly files: {

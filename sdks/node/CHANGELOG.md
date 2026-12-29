@@ -6,6 +6,26 @@ All notable changes to `gabriel-slack` are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Messages carry `reactions: MessageReaction[]` (`{ emoji, count, users }`, spec §10.2), empty when there are
+  none: `HistoryMessage` (`channels.getHistory` / `iterateHistory` / `getMessages`, activity entries) and
+  `ThreadMessage` (`threads.getContext` / `iterateReplies`), also on scoped clients. `users` have resolved
+  names and can be fewer than `count` when Slack truncates the list. No extra `reactions.get` request.
+- `threads.getContext({ latest })` reads only replies older than a timestamp (itself excluded), and
+  `ThreadContext.hasMore` tells whether there are replies older than the returned ones.
+
+### Changed
+- `threads.getContext({ limit })` counts replies only; the root message comes on top.
+
+### Fixed
+- `threads.getContext()` with a `limit` above 200 returned messages out of order, repeated the root
+  message and did not end with the newest reply. It now returns the root once, then the newest `limit`
+  replies from oldest to newest; `formattedTranscript` follows the same order.
+- `threads.getContext()` always includes the root, also when `threadTs` is a reply and Slack returns only
+  that reply.
+- `threads.iterateReplies()` repeated the root message on every page; it now yields it once. The order is
+  unchanged and now documented: newer pages first, oldest to newest within a page.
+
 ## [0.16.0] - 2026-12-24
 
 ### Added
