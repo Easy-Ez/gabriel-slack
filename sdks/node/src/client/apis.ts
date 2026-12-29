@@ -48,12 +48,42 @@ async function senderOf(h: Hydrator, msg: Obj): Promise<UserRef> {
   return userRef(rec, id);
 }
 
+/** One emoji reaction on a message (spec §10.2). */
+export interface MessageReaction {
+  /** Emoji name without colons, e.g. `eyes`; a skin-tone suffix (`wave::skin-tone-2`) is kept. */
+  emoji: string;
+  /** Total reported by Slack. */
+  count: number;
+  /** Who reacted, with resolved names. Slack may truncate the list: it can be shorter than `count`. */
+  users: UserRef[];
+}
+
+/** The well-formed entries of a raw message's `reactions`. */
+function rawReactions(msg: Obj): Array<{ emoji: string; count: number; users: string[] }> {
+  if (!Array.isArray(msg.reactions)) return [];
+  return msg.reactions.flatMap((entry) => {
+    const { name, count, users } = o(entry);
+    if (!s(name) || !Number.isInteger(count) || !Array.isArray(users)) return [];
+    return [{ emoji: name as string, count: count as number, users: users.filter((u): u is string => s(u) !== undefined) }];
+  });
+}
+
 /** Loads every user / channel referenced by a list of messages, then renders Markdown. */
 async function renderMessages(
   h: Hydrator,
   messages: Obj[],
 ): Promise<
-  Array<{ msg: Obj; sender: UserRef; markdown: string; linkPreviews: LinkPreview[]; files: FileRef[]; mentions: Mention[]; mentionReasons: MentionReason[]; attribution?: MessageAttribution }>
+  Array<{
+    msg: Obj;
+    sender: UserRef;
+    markdown: string;
+    linkPreviews: LinkPreview[];
+    files: FileRef[];
+    mentions: Mention[];
+    mentionReasons: MentionReason[];
+    reactions: MessageReaction[];
+    attribution?: MessageAttribution;
+  }>
 > {
   const ids = new Set<string>();
   for (const m of messages) {
@@ -61,6 +91,7 @@ async function renderMessages(
     for (const mm of (s(m.text) ?? "").matchAll(/<@([UW][A-Z0-9]+)/g)) ids.add(mm[1]!);
     for (const id of attributionUserIds(m)) ids.add(id);
     for (const id of attachmentEntityIds(m).users) ids.add(id);
+    for (const { users } of rawReactions(m)) for (const id of users) if (/^[UW]/.test(id)) ids.add(id);
   }
   await Promise.allSettled([...ids].map((id) => h.users.load(id)));
   return Promise.all(
@@ -79,6 +110,7 @@ async function renderMessages(
         files: toFileRefs(msg.files),
         mentions,
         mentionReasons: mentionReasonsOf(mentions, { selfUserId: h.selfUserId, isMySubteam: (id) => h.subteamMembership(id) }),
+        reactions: rawReactions(msg).map((r) => ({ ...r, users: r.users.map((id) => userRef(h.users.peek(id), id)) })),
         ...(attribution ? { attribution } : {}),
       };
     }),
@@ -102,13 +134,18 @@ export interface ThreadMessage {
   mentions: Mention[];
   /** Why the message mentions me (same rules as `message.created.mentionReasons`). */
   mentionReasons: MentionReason[];
+  /** Emoji reactions (spec §10.2); empty when none. */
+  reactions: MessageReaction[];
   isDeleted: boolean;
 }
 
 export interface ThreadContext {
   channel: ChannelRef;
   rootTs: string;
+  /** The root message, then the replies from oldest to newest. */
   messages: ThreadMessage[];
+  /** Whether the thread has replies older than the returned ones. */
+  hasMore: boolean;
   participants: UserRef[];
   /** Readable transcript with resolved names, ready to use as LLM input. */
   formattedTranscript: string;
@@ -151,6 +188,12 @@ export function formatTranscript(channel: ChannelRef, rootTs: string, messages: 
   return lines.join("\n").trimEnd();
 }
 
+/** Root timestamp of the thread a `conversations.replies` page belongs to. */
+function threadRootOf(page: Obj[]): string | undefined {
+  const first = page[0];
+  return first && (s(first.thread_ts) ?? s(first.ts));
+}
+
 /** Result of {@link ThreadsApi.watch}. */
 export interface ThreadWatchResult {
   /** Replies delivered as `message.created` (`delivery: "backfill"`) by this call, duplicates excluded. */
@@ -184,40 +227,70 @@ export class ThreadsApi {
     private readonly hooks: ThreadWatchHooks,
   ) {}
 
-  private async page(channel: string, ts: string, limit: number, cursor?: string, oldest?: string) {
+  private async page(channel: string, ts: string, limit: number, range: { cursor?: string | undefined; oldest?: string | undefined; latest?: string | undefined }) {
+    const { cursor, oldest, latest } = range;
     return this.core.callWebApi<{ messages?: Obj[]; has_more?: boolean; response_metadata?: { next_cursor?: string } }>(
       "conversations.replies",
       {
         channel,
         ts,
-        inclusive: true,
+        inclusive: latest === undefined,
         limit,
         include_tombstones: true,
         cached_latest_updates: "{}",
         ...(cursor ? { cursor } : {}),
         ...(oldest ? { oldest } : {}),
+        ...(latest ? { latest } : {}),
       },
       { reason: "history-api/fetchReplies" },
     );
   }
 
-  /** Whole-thread context. `threadTs` may be the root or any reply; the root is located automatically. */
-  async getContext(opts: { channel: string; threadTs: string; limit?: number }): Promise<ThreadContext> {
+  /**
+   * The root message and the newest `limit` replies (default 50, at most 1000; the root is not
+   * counted), from oldest to newest. `threadTs` may be the root or any reply; the root is located
+   * automatically. `latest` keeps only replies older than that timestamp: pass the `ts` of the
+   * oldest reply you have to read further back while `hasMore` is true.
+   */
+  async getContext(opts: { channel: string; threadTs: string; limit?: number; latest?: string }): Promise<ThreadContext> {
     const channel = assertChannelId(opts.channel);
     const ts = assertTs(opts.threadTs, "threadTs");
+    const latest = opts.latest === undefined ? undefined : assertTs(opts.latest, "latest");
     const limit = Math.min(Math.max(1, opts.limit ?? 50), 1000);
-    const raw: Obj[] = [];
+    // Pages come newest first and each one repeats the root (spec §10.2).
+    let from = ts;
+    let rootTs: string | undefined;
+    let root: Obj | undefined;
+    const replies = new Map<string, Obj>();
     let cursor: string | undefined;
-    do {
-      const res = await this.page(channel, ts, Math.min(200, limit - raw.length), cursor);
-      raw.push(...(res.messages ?? []));
-      cursor = res.has_more ? s(res.response_metadata?.next_cursor) : undefined;
-    } while (cursor && raw.length < limit);
-    const first = raw[0];
-    const rootTs = (first && (s(first.thread_ts) ?? s(first.ts))) ?? ts;
+    let hasMore = false;
+    for (;;) {
+      // One more than the replies still needed: the root may count towards the page limit.
+      const res = await this.page(channel, from, Math.min(200, limit - replies.size + 1), { cursor, latest });
+      const page = res.messages ?? [];
+      if (rootTs === undefined) {
+        rootTs = threadRootOf(page) ?? ts;
+        if (rootTs !== from && !page.some((m) => m.ts === rootTs)) {
+          from = rootTs;
+          continue;
+        }
+      }
+      for (const m of page) {
+        const mts = s(m.ts);
+        if (mts === rootTs) root ??= m;
+        else if (mts) replies.set(mts, m);
+      }
+      hasMore = res.has_more === true;
+      const next = hasMore ? s(res.response_metadata?.next_cursor) : undefined;
+      if (!next || next === cursor || replies.size >= limit) break;
+      cursor = next;
+    }
+    hasMore ||= replies.size > limit;
+    const newest = [...replies].sort(([a], [b]) => compareTs(a, b)).slice(-limit);
+    const raw = [...(root ? [root] : []), ...newest.map(([, m]) => m)];
     for (const m of raw) if (s(m.ts)) this.h.recordThreadRoot(s(m.ts)!, s(m.thread_ts) ?? null);
     const rendered = await renderMessages(this.h, raw);
-    const messages: ThreadMessage[] = rendered.map(({ msg, sender, markdown, linkPreviews, files, mentions, mentionReasons, attribution }) => ({
+    const messages: ThreadMessage[] = rendered.map(({ msg, sender, markdown, linkPreviews, files, mentions, mentionReasons, reactions, attribution }) => ({
       ts: s(msg.ts) ?? "",
       sender,
       markdown,
@@ -226,6 +299,7 @@ export class ThreadsApi {
       files,
       mentions,
       mentionReasons,
+      reactions,
       isDeleted: msg.subtype === "tombstone" || msg.is_deleted === true,
     }));
     const participants = new Map<string, UserRef>();
@@ -234,17 +308,29 @@ export class ThreadsApi {
     const chRef = channelRef(ch, channel);
     const imName = ch?.imUserId ? this.h.resolver.channelName?.(channel) : undefined;
     if (imName) chRef.name = imName;
-    return { channel: chRef, rootTs, messages, participants: [...participants.values()], formattedTranscript: formatTranscript(chRef, rootTs, messages) };
+    return { channel: chRef, rootTs, messages, hasMore, participants: [...participants.values()], formattedTranscript: formatTranscript(chRef, rootTs, messages) };
   }
 
+  /**
+   * Iterates the root (once) and every reply, page by page as Slack returns them: oldest to newest
+   * within a page, but newer pages first. A thread longer than `pageSize` is therefore not in
+   * chronological order overall.
+   */
   async *iterateReplies(opts: { channel: string; threadTs: string; pageSize?: number; oldest?: string }): AsyncIterable<ThreadMessage> {
     const channel = assertChannelId(opts.channel);
     const ts = assertTs(opts.threadTs, "threadTs");
     const pageSize = Math.min(Math.max(1, opts.pageSize ?? 100), 200);
     let cursor: string | undefined;
+    let rootTs: string | undefined;
+    let rootSeen = false;
     do {
-      const res = await this.page(channel, ts, pageSize, cursor, opts.oldest);
-      for (const r of await renderMessages(this.h, res.messages ?? [])) {
+      const res = await this.page(channel, ts, pageSize, { cursor, oldest: opts.oldest });
+      const page = res.messages ?? [];
+      rootTs ??= threadRootOf(page);
+      // Every page repeats the root (spec §10.2).
+      const fresh = rootSeen ? page.filter((m) => m.ts !== rootTs) : page;
+      rootSeen ||= page.some((m) => m.ts === rootTs);
+      for (const r of await renderMessages(this.h, fresh)) {
         yield {
           ts: s(r.msg.ts) ?? "",
           sender: r.sender,
@@ -254,6 +340,7 @@ export class ThreadsApi {
           files: r.files,
           mentions: r.mentions,
           mentionReasons: r.mentionReasons,
+          reactions: r.reactions,
           isDeleted: r.msg.subtype === "tombstone",
         };
       }
@@ -788,7 +875,8 @@ export class SearchApi {
     }
     const rendered = await renderMessages(
       this.h,
-      flat.map((f) => ({ ...f.msg, text: stripHighlight(s(f.msg.text) ?? "") })),
+      // Hits do not expose reactions, so do not look up who reacted.
+      flat.map((f) => ({ ...f.msg, text: stripHighlight(s(f.msg.text) ?? ""), reactions: undefined })),
     );
     const hits: SearchMessageHit[] = [];
     rendered.forEach((r2, i) => {
@@ -1188,6 +1276,8 @@ export interface HistoryMessage {
   mentions: Mention[];
   /** Why the message mentions me (same rules as `message.created.mentionReasons`). */
   mentionReasons: MentionReason[];
+  /** Emoji reactions (spec §10.2); empty when none. */
+  reactions: MessageReaction[];
   thread: { rootTs: string; replyCount: number; latestReplyTs?: string } | null;
   /** Raw message subtype (`channel_join`, `bot_message`, `thread_broadcast`, …) if any. */
   subtype?: string;
@@ -1371,7 +1461,7 @@ export class ChannelsApi {
   }
 }
 
-function toHistoryMessage({ msg, sender, markdown, linkPreviews, files, mentions, mentionReasons, attribution }: Rendered): HistoryMessage {
+function toHistoryMessage({ msg, sender, markdown, linkPreviews, files, mentions, mentionReasons, reactions, attribution }: Rendered): HistoryMessage {
   const replyCount = typeof msg.reply_count === "number" ? msg.reply_count : 0;
   const threadTs = s(msg.thread_ts);
   const latest = s(msg.latest_reply);
@@ -1385,6 +1475,7 @@ function toHistoryMessage({ msg, sender, markdown, linkPreviews, files, mentions
     files,
     mentions,
     mentionReasons,
+    reactions,
     thread: threadTs ? { rootTs: threadTs, replyCount, ...(latest ? { latestReplyTs: latest } : {}) } : null,
     ...(subtype ? { subtype } : {}),
     isDeleted: subtype === "tombstone" || msg.is_deleted === true,

@@ -9,6 +9,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import cmp_to_key
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, overload
 
 from ..core.types import RequestOpts
@@ -90,6 +91,30 @@ async def _sender_of(h: Hydrator, msg: Obj) -> UserRef:
     return user_ref(rec, id)
 
 
+@dataclass(kw_only=True, slots=True)
+class MessageReaction:
+    """One emoji reaction on a message (spec §10.2)."""
+
+    #: Emoji name without colons, e.g. ``eyes``; a skin-tone suffix (``wave::skin-tone-2``) is kept.
+    emoji: str
+    #: Total reported by Slack.
+    count: int
+    #: Who reacted, with resolved names. Slack may truncate the list: it can be shorter than ``count``.
+    users: list[UserRef]
+
+
+def _raw_reactions(msg: Obj) -> list[tuple[str, int, list[str]]]:
+    """The well-formed entries of a raw message's ``reactions``, as (name, count, user IDs)."""
+    entries = msg.get("reactions")
+    out: list[tuple[str, int, list[str]]] = []
+    for entry in entries if isinstance(entries, list) else []:
+        name, count, users = (_o(entry).get(k) for k in ("name", "count", "users"))
+        if not _s(name) or not isinstance(count, int) or isinstance(count, bool) or not isinstance(users, list):
+            continue
+        out.append((str(name), count, [u for u in users if _s(u)]))
+    return out
+
+
 @dataclass(slots=True)
 class _Rendered:
     msg: Obj
@@ -100,6 +125,7 @@ class _Rendered:
     mentions: list[Mention] = field(default_factory=list)
     mention_reasons: list[MentionReason] = field(default_factory=list)
     link_previews: list[LinkPreview] = field(default_factory=list)
+    reactions: list[MessageReaction] = field(default_factory=list)
 
 
 async def _render_messages(h: Hydrator, messages: list[Obj]) -> list[_Rendered]:
@@ -114,6 +140,10 @@ async def _render_messages(h: Hydrator, messages: list[Obj]) -> list[_Rendered]:
             ids[uid] = None
         for uid in attachment_entity_ids(m)[0]:
             ids[uid] = None
+        for _, _, users in _raw_reactions(m):
+            for uid in users:
+                if _HUMAN_ID.match(uid):
+                    ids[uid] = None
     await asyncio.gather(*(h.users.load(id) for id in ids), return_exceptions=True)
 
     ctx = NormalizeContext(self_user_id=h.self_user_id, is_my_subteam=h.subteam_membership)
@@ -140,6 +170,10 @@ async def _render_messages(h: Hydrator, messages: list[Obj]) -> list[_Rendered]:
             mentions,
             mention_reasons_of(mentions, ctx),
             extract_link_previews(msg, h.resolver),
+            [
+                MessageReaction(emoji=name, count=count, users=[user_ref(h.users.peek(id), id) for id in users])
+                for name, count, users in _raw_reactions(msg)
+            ],
         )
 
     return list(await asyncio.gather(*(one(m) for m in messages)))
@@ -165,16 +199,21 @@ class ThreadMessage:
     mentions: list[Mention] = field(default_factory=list)
     #: Why the message mentions me (same rules as ``message.created.mention_reasons``).
     mention_reasons: list[MentionReason] = field(default_factory=list)
+    #: Emoji reactions (spec §10.2); empty when none.
+    reactions: list[MessageReaction] = field(default_factory=list)
 
 
 @dataclass(kw_only=True, slots=True)
 class ThreadContext:
     channel: ChannelRef
     root_ts: str
+    #: The root message, then the replies from oldest to newest.
     messages: list[ThreadMessage]
     participants: list[UserRef]
     #: Readable transcript with resolved names, ready to use as LLM input.
     formatted_transcript: str
+    #: Whether the thread has replies older than the returned ones.
+    has_more: bool = False
 
 
 def _format_time(ts: str) -> str:
@@ -220,6 +259,11 @@ def format_transcript(channel: ChannelRef, root_ts: str, messages: list[ThreadMe
     return "\n".join(lines).rstrip()
 
 
+def _thread_root_of(page: list[Obj]) -> str | None:
+    """Root timestamp of the thread a ``conversations.replies`` page belongs to."""
+    return _s(page[0].get("thread_ts")) or _s(page[0].get("ts")) if page else None
+
+
 @dataclass(kw_only=True, slots=True)
 class ThreadWatchResult:
     """Result of :meth:`ThreadsApi.watch`."""
@@ -259,12 +303,19 @@ class ThreadsApi:
         self._hooks = hooks
 
     async def _page(
-        self, channel: str, ts: str, limit: int, cursor: str | None = None, oldest: str | None = None
+        self,
+        channel: str,
+        ts: str,
+        limit: int,
+        *,
+        cursor: str | None = None,
+        oldest: str | None = None,
+        latest: str | None = None,
     ) -> Obj:
         fields: Obj = {
             "channel": channel,
             "ts": ts,
-            "inclusive": True,
+            "inclusive": latest is None,
             "limit": limit,
             "include_tombstones": True,
             "cached_latest_updates": "{}",
@@ -273,25 +324,54 @@ class ThreadsApi:
             fields["cursor"] = cursor
         if oldest:
             fields["oldest"] = oldest
+        if latest:
+            fields["latest"] = latest
         return await self._core.call_web_api(
             "conversations.replies", fields, RequestOpts(reason="history-api/fetchReplies")
         )
 
-    async def get_context(self, channel: str, thread_ts: str, *, limit: int = 50) -> ThreadContext:
-        """Whole-thread context. ``thread_ts`` may be the root or any reply; the root is located automatically."""
+    async def get_context(
+        self, channel: str, thread_ts: str, *, limit: int = 50, latest: str | None = None
+    ) -> ThreadContext:
+        """The root message and the newest ``limit`` replies, from oldest to newest.
+
+        ``limit`` (at most 1000) does not count the root. ``thread_ts`` may be the root or any reply;
+        the root is located automatically. ``latest`` keeps only replies older than that timestamp:
+        pass the ``ts`` of the oldest reply you have to read further back while ``has_more`` is true.
+        """
         channel = assert_channel_id(channel)
         ts = assert_ts(thread_ts, "thread_ts")
+        latest = None if latest is None else assert_ts(latest, "latest")
         limit = min(max(1, limit), 1000)
-        raw: list[Obj] = []
+        # Pages come newest first and each one repeats the root (spec §10.2).
+        source = ts
+        root_ts: str | None = None
+        root: Obj | None = None
+        replies: dict[str, Obj] = {}
         cursor: str | None = None
         while True:
-            res = await self._page(channel, ts, min(200, limit - len(raw)), cursor)
-            raw.extend(m for m in res.get("messages") or [] if isinstance(m, dict))
-            cursor = _s(_o(res.get("response_metadata")).get("next_cursor")) if res.get("has_more") else None
-            if not (cursor and len(raw) < limit):
+            # One more than the replies still needed: the root may count towards the page limit.
+            res = await self._page(channel, source, min(200, limit - len(replies) + 1), cursor=cursor, latest=latest)
+            page = [m for m in res.get("messages") or [] if isinstance(m, dict)]
+            if root_ts is None:
+                root_ts = _thread_root_of(page) or ts
+                if root_ts != source and all(m.get("ts") != root_ts for m in page):
+                    source = root_ts
+                    continue
+            for raw_msg in page:
+                msg_ts = _s(raw_msg.get("ts"))
+                if msg_ts == root_ts:
+                    root = root or raw_msg
+                elif msg_ts:
+                    replies[msg_ts] = raw_msg
+            has_more = res.get("has_more") is True
+            next_cursor = _s(_o(res.get("response_metadata")).get("next_cursor")) if has_more else None
+            if not next_cursor or next_cursor == cursor or len(replies) >= limit:
                 break
-        first = raw[0] if raw else None
-        root_ts = ((_s(first.get("thread_ts")) or _s(first.get("ts"))) if first else None) or ts
+            cursor = next_cursor
+        has_more = has_more or len(replies) > limit
+        newest = sorted(replies, key=cmp_to_key(compare_ts))[-limit:]
+        raw = [*([root] if root else []), *(replies[t] for t in newest)]
         for raw_msg in raw:
             if _s(raw_msg.get("ts")):
                 self._h.record_thread_root(raw_msg["ts"], _s(raw_msg.get("thread_ts")))
@@ -306,6 +386,7 @@ class ThreadsApi:
                 files=r.files,
                 mentions=r.mentions,
                 mention_reasons=r.mention_reasons,
+                reactions=r.reactions,
                 is_deleted=r.msg.get("subtype") == "tombstone" or r.msg.get("is_deleted") is True,
             )
             for r in rendered
@@ -328,19 +409,31 @@ class ThreadsApi:
             messages=messages,
             participants=list(participants.values()),
             formatted_transcript=format_transcript(ch_ref, root_ts, messages),
+            has_more=has_more,
         )
 
     async def iterate_replies(
         self, channel: str, thread_ts: str, *, page_size: int = 100, oldest: str | None = None
     ) -> AsyncIterator[ThreadMessage]:
+        """Iterates the root (once) and every reply, page by page as Slack returns them.
+
+        Replies go from oldest to newest within a page, but newer pages come first: a thread longer
+        than ``page_size`` is not in chronological order overall.
+        """
         channel = assert_channel_id(channel)
         ts = assert_ts(thread_ts, "thread_ts")
         page_size = min(max(1, page_size), 200)
         cursor: str | None = None
+        root_ts: str | None = None
+        root_seen = False
         while True:
-            res = await self._page(channel, ts, page_size, cursor, oldest)
-            msgs = [m for m in res.get("messages") or [] if isinstance(m, dict)]
-            for r in await _render_messages(self._h, msgs):
+            res = await self._page(channel, ts, page_size, cursor=cursor, oldest=oldest)
+            page = [m for m in res.get("messages") or [] if isinstance(m, dict)]
+            root_ts = root_ts or _thread_root_of(page)
+            # Every page repeats the root (spec §10.2).
+            fresh = [m for m in page if m.get("ts") != root_ts] if root_seen else page
+            root_seen = root_seen or any(m.get("ts") == root_ts for m in page)
+            for r in await _render_messages(self._h, fresh):
                 yield ThreadMessage(
                     ts=_s(r.msg.get("ts")) or "",
                     sender=r.sender,
@@ -350,6 +443,7 @@ class ThreadsApi:
                     files=r.files,
                     mentions=r.mentions,
                     mention_reasons=r.mention_reasons,
+                    reactions=r.reactions,
                     is_deleted=r.msg.get("subtype") == "tombstone",
                 )
             cursor = _s(_o(res.get("response_metadata")).get("next_cursor")) if res.get("has_more") else None
@@ -552,8 +646,10 @@ class SearchApi:
             for m in msgs:
                 if isinstance(m, dict):
                     flat.append((m, channel if channel else _o(m.get("channel"))))
+        # Hits do not expose reactions, so do not look up who reacted.
         rendered = await _render_messages(
-            self._h, [{**m, "text": strip_highlight(_s(m.get("text")) or "")} for m, _ in flat]
+            self._h,
+            [{**m, "text": strip_highlight(_s(m.get("text")) or ""), "reactions": None} for m, _ in flat],
         )
         hits: list[SearchMessageHit] = []
         for (_, ch), r2 in zip(flat, rendered, strict=True):
@@ -1027,6 +1123,8 @@ class HistoryMessage:
     mentions: list[Mention] = field(default_factory=list)
     #: Why the message mentions me (same rules as ``message.created.mention_reasons``).
     mention_reasons: list[MentionReason] = field(default_factory=list)
+    #: Emoji reactions (spec §10.2); empty when none.
+    reactions: list[MessageReaction] = field(default_factory=list)
     #: Raw message subtype (``channel_join``, ``bot_message``, ``thread_broadcast``, …) if any.
     subtype: str | None = None
     is_deleted: bool = False
@@ -1277,6 +1375,7 @@ def _to_history_message(r: _Rendered) -> HistoryMessage:
         files=r.files,
         mentions=r.mentions,
         mention_reasons=r.mention_reasons,
+        reactions=r.reactions,
         subtype=_s(msg.get("subtype")),
         is_deleted=msg.get("subtype") == "tombstone" or msg.get("is_deleted") is True,
         thread=HistoryThread(

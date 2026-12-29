@@ -6,6 +6,26 @@ All notable changes to the Python SDK are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Messages carry `reactions: list[MessageReaction]` (`emoji`, `count`, `users`, spec §10.2), empty when there are
+  none: `HistoryMessage` (`channels.get_history` / `iterate_history` / `get_messages`, activity entries) and
+  `ThreadMessage` (`threads.get_context` / `iterate_replies`), also on scoped clients. `users` have resolved
+  names and can be fewer than `count` when Slack truncates the list. No extra `reactions.get` request.
+- `threads.get_context(latest=…)` reads only replies older than a timestamp (itself excluded), and
+  `ThreadContext.has_more` tells whether there are replies older than the returned ones.
+
+### Changed
+- `threads.get_context(limit=…)` counts replies only; the root message comes on top.
+
+### Fixed
+- `threads.get_context()` with a `limit` above 200 returned messages out of order, repeated the root
+  message and did not end with the newest reply. It now returns the root once, then the newest `limit`
+  replies from oldest to newest; `formatted_transcript` follows the same order.
+- `threads.get_context()` always includes the root, also when `thread_ts` is a reply and Slack returns only
+  that reply.
+- `threads.iterate_replies()` repeated the root message on every page; it now yields it once. The order is
+  unchanged and now documented: newer pages first, oldest to newest within a page.
+
 ## [0.16.0] - 2026-12-24
 
 ### Added

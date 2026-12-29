@@ -29,7 +29,7 @@
 | 被 `@` 识别 | `evt.mentionReasons` / `evt.isMentioningMe` | 区分直接 `@我`、我所在的用户组、`@here` / `@channel` / `@everyone`；只关心点名我本人时用 `mentionReasons.includes("direct")` |
 | 发送 / 编辑 / 删除 | `client.chat.*` | Markdown 输入，超长自动拆分，网络抖动重试不重复发 |
 | LLM 流式回复 | `ctx.replyStream()` / `client.chat.createStream()` | 打字机效果；对方在 Slack 里删掉回复时自动取消生成 |
-| 线程上下文 | `client.threads.getContext()` | 传根消息或任意子回复的 `ts`，拿到整条线程和给 LLM 用的文字记录 |
+| 线程上下文 | `client.threads.getContext()` | 传根消息或任意子回复的 `ts`，拿到根消息、最新的若干条回复（默认 50 条）和给 LLM 用的文字记录 |
 | 关注同事状态 | `client.presence.watch()` | 上下线、自定义状态、勿扰变化；重连自动恢复且不刷屏 |
 | 文件 | `client.files.*` | 上传并分享，几张图和带格式的文字可以放在同一条消息里；私有附件流式下载，可限制大小 |
 | 搜索 | `client.search.*` | 消息 / 文件 / 频道 / 成员，支持 `in:#频道 from:@用户 after:日期` 语法 |
@@ -192,7 +192,7 @@ client.on("message.created", async (evt, ctx) => {
 | 模块 | 方法 |
 | :--- | :--- |
 | `client.chat` | `send({ channel, markdown \| blocks, threadTs?, broadcast?, priority?, preserveUnreadCursor?, autoChunk? })`、`update`、`delete`、`sendTyping`、`createStream` |
-| `client.threads` | `getContext({ channel, threadTs, limit })`、`iterateReplies`、`markRead`、`subscribe`、`unsubscribe`（会改 Slack 上的订阅状态）；`watch({ channel, threadTs, after? })`、`unwatch`、`watched()`（只在本地生效） |
+| `client.threads` | `getContext({ channel, threadTs, limit, latest? })`、`iterateReplies`、`markRead`、`subscribe`、`unsubscribe`（会改 Slack 上的订阅状态）；`watch({ channel, threadTs, after? })`、`unwatch`、`watched()`（只在本地生效） |
 | `client.files` | `upload`、`uploadMany`（最多 10 个文件和一段带格式的文字合成一条消息，返回这条消息的 `ts`）、`downloadStream` / `downloadBuffer`（`maxBytes`）、`getInfo`、`delete` |
 | `client.search` | `messages`、`files`、`channels`、`people`、`iterateMessages`、`iterateFiles` |
 | `client.presence` | `watch(userIds, { trackProfileAndDnd })`、`watchProfiles(userIds)`、`getStatus(userId)` |
@@ -201,6 +201,19 @@ client.on("message.created", async (evt, ctx) => {
 | `client.usergroups` | `list()`：启用中的用户组 `{ id, handle, name?, isMember? }`，从内存返回并随事件更新 |
 | `client.channels` | `resolve`、`getHistory`、`iterateHistory`、`getMessages({ channel, timestamps })`、`listDirect` / `iterateDirect({ activeSince })`（我的私信与群聊及其最近活动时间） |
 | `client.activity` | `list({ types, limit, cursor, unreadOnly })`、`iterate({ types, since })`：活动流（提及、私信、线程回复、表情回应），每一项解析为完整消息 |
+
+**读线程**：`getContext()` 的 `messages` 第一条永远是根消息，后面是最新的 `limit` 条回复（默认 50，最多 1000，不计根消息），按时间从旧到新。`hasMore` 为 `true` 说明前面还有更早的回复，把手上最早一条回复的 `ts` 传给 `latest` 就能接着往前读（只取早于它的回复，不含它本身）：
+
+```typescript
+const newest = await client.threads.getContext({ channel, threadTs, limit: 100 });
+if (newest.hasMore) {
+  const older = await client.threads.getContext({ channel, threadTs, limit: 100, latest: newest.messages[1].ts });
+}
+```
+
+`iterateReplies()` 遍历全部回复，根消息只出现一次。它按 Slack 的分页顺序产出：页内从旧到新，但**先给最新一页，再给更早的页**，所以超过一页的线程整体不是时间顺序，需要时自行按 `ts` 排序。
+
+**消息上的表情**：频道历史、线程、`getMessages` 和活动流里的消息都带 `reactions: [{ emoji, count, users }]`，没有时为 `[]`。`emoji` 不带冒号，肤色后缀保留（`wave::skin-tone-2`）；`count` 是总数；`users` 是已解析名字的人，Slack 截断名单时会少于 `count`，名字解析失败的只有 `id`。搜索结果和 `formattedTranscript` 不含表情。
 
 **发送时 SDK 已经替你处理的事：**
 

@@ -645,6 +645,37 @@ anything read, opens or closes a conversation, or writes in any other way.
 History, thread, activity and search messages carry `mentions` and `mentionReasons` computed by
 the rules of §6.4, and `linkPreviews` by the rules of §6.5 (their `markdown` excludes previews). History messages also carry the raw `subtype` and a deletion flag.
 
+**Reactions.** Messages read from history, threads, by timestamp and from the activity feed carry
+`reactions`, one entry per emoji in Slack's order, empty when there are none:
+
+* `emoji` is the name without colons (`eyes`); a skin-tone suffix (`wave::skin-tone-2`) is kept.
+* `count` is the total Slack reports. `users` are the people who reacted, with resolved names. Slack
+  may truncate that list, so it can hold fewer than `count` entries.
+* They come from the `reactions` (`[{ name, count, users }]`) of the message as it was read; the SDK
+  never calls `reactions.get`. Names are looked up together with the other users of the page, and a
+  user that cannot be resolved is kept as its ID alone.
+* An entry whose `name`, `count` or `users` is missing or has the wrong type is skipped, without
+  failing the message.
+
+Search hits do not carry reactions, and `formattedTranscript` does not mention them.
+
+**Threads.** `conversations.replies` returns the newest page first (oldest to newest within the
+page), `next_cursor` leads to older replies, and every page repeats the root message.
+
+* `threads.getContext({ channel, threadTs, limit, latest })` returns the root message, exactly once
+  and always first, followed by the newest `limit` replies (default 50, at most 1000) from oldest
+  to newest, without duplicates. `limit` does not count the root. `formattedTranscript` uses the
+  same order. When `threadTs` is a reply and Slack's answer lacks the root, the thread is read again
+  from the root.
+* `latest` restricts it to replies older than that timestamp, which is itself excluded (sent as
+  `latest` with `inclusive = false`). A malformed `latest` fails with `INVALID_ARGUMENT`. Slack still
+  returns the root then, so a `latest` before the first reply yields the root alone.
+* `hasMore` tells whether the thread has replies older than the returned ones. Passing the `ts` of the
+  oldest returned reply as the next `latest` reads further back.
+* `threads.iterateReplies` yields the root once and then the replies page by page as Slack returns
+  them: from oldest to newest within a page, but newer pages before older ones. In a thread longer
+  than one page the overall order is therefore **not** chronological.
+
 ### 10.3 Extra threads
 
 Replies in threads the client never took part in are not in channel history and not on either list

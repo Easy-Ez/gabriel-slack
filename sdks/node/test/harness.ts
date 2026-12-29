@@ -1,6 +1,7 @@
 import { createPublicKey, verify, type JsonWebKey } from "node:crypto";
 import { EventEmitter } from "node:events";
 import type { RawWsFrame, WebSocketLike } from "../src/core/types.js";
+import { compareTs } from "../src/util/validate.js";
 import { GabrielClient, type GabrielClientOptions } from "../src/client/client.js";
 
 export const TEAM = "T0123456789";
@@ -218,6 +219,32 @@ export class FakeSlack {
   on(method: string, handler: ApiHandler): this {
     this.api.set(method, handler);
     return this;
+  }
+
+  /**
+   * Serves one thread (root first, then its replies) through `conversations.replies` as Slack does:
+   * newest page first, oldest to newest within a page, the root repeated on every page, bounded by
+   * `oldest` / `latest` / `inclusive`. `rootCounts`: whether the root uses up one of `limit`.
+   */
+  serveThread(messages: Array<Record<string, unknown> & { ts: string }>, opts: { rootCounts?: boolean } = {}): this {
+    const [root, ...replies] = messages;
+    return this.on("conversations.replies", (f) => {
+      if (!messages.some((m) => m.ts === f.ts)) return { ok: false, error: "thread_not_found" };
+      const inclusive = f.inclusive === "true";
+      const within = replies.filter(({ ts }) => {
+        if (f.latest && (inclusive ? compareTs(ts, f.latest) > 0 : compareTs(ts, f.latest) >= 0)) return false;
+        if (f.oldest && (inclusive ? compareTs(ts, f.oldest) < 0 : compareTs(ts, f.oldest) <= 0)) return false;
+        return !f.cursor || compareTs(ts, f.cursor.replace("before:", "")) < 0;
+      });
+      const page = within.slice(-Math.max(1, Number(f.limit) - (opts.rootCounts ? 1 : 0)));
+      const more = within.length > page.length;
+      return {
+        ok: true,
+        messages: [root, ...page],
+        has_more: more,
+        ...(more ? { response_metadata: { next_cursor: `before:${page[0]!.ts}` } } : {}),
+      };
+    });
   }
 
   callsTo(method: string): ApiCall[] {

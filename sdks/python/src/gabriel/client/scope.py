@@ -229,9 +229,11 @@ class _ScopedThreads:
         self._scope = scope
         self._threads = threads
 
-    async def get_context(self, channel: str, thread_ts: str, *, limit: int = 50) -> ThreadContext:
+    async def get_context(
+        self, channel: str, thread_ts: str, *, limit: int = 50, latest: str | None = None
+    ) -> ThreadContext:
         self._scope._check_read(channel)
-        return await self._threads.get_context(channel, thread_ts, limit=limit)
+        return await self._threads.get_context(channel, thread_ts, limit=limit, latest=latest)
 
     def iterate_replies(self, channel: str, thread_ts: str, *, page_size: int = 100) -> AsyncIterator[ThreadMessage]:
         self._scope._check_read(channel)

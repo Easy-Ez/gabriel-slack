@@ -28,6 +28,7 @@ from gabriel.core.auth import AuthOptions
 from gabriel.core.metadata import Endpoints
 from gabriel.core.types import RawWsFrame
 from gabriel.core.ws import WebSocketHandshakeError
+from gabriel.util.validate import compare_ts
 
 TEAM = "T0123456789"
 SELF = "U0SELF00001"
@@ -403,6 +404,34 @@ class FakeSlack:
     def on(self, method: str, handler: ApiHandler) -> FakeSlack:
         self._api[method] = handler
         return self
+
+    def serve_thread(self, messages: list[dict[str, Any]], *, root_counts: bool = False) -> FakeSlack:
+        """Serves one thread (root first, then its replies) through ``conversations.replies`` as Slack does.
+
+        Newest page first, oldest to newest within a page, the root repeated on every page, bounded
+        by ``oldest`` / ``latest`` / ``inclusive``. ``root_counts``: whether the root uses up one of
+        ``limit``.
+        """
+        root, *replies = messages
+
+        def handler(f: dict[str, str], _n: int) -> dict[str, Any]:
+            if all(m["ts"] != f["ts"] for m in messages):
+                return {"ok": False, "error": "thread_not_found"}
+            edge = 1 if f.get("inclusive") == "true" else 0
+            within = [
+                m
+                for m in replies
+                if ("latest" not in f or compare_ts(m["ts"], f["latest"]) < edge)
+                and ("oldest" not in f or compare_ts(m["ts"], f["oldest"]) > -edge)
+                and ("cursor" not in f or compare_ts(m["ts"], f["cursor"].removeprefix("before:")) < 0)
+            ]
+            page = within[-max(1, int(f["limit"]) - (1 if root_counts else 0)) :]
+            res: dict[str, Any] = {"ok": True, "messages": [root, *page], "has_more": len(within) > len(page)}
+            if res["has_more"]:
+                res["response_metadata"] = {"next_cursor": f"before:{page[0]['ts']}"}
+            return res
+
+        return self.on("conversations.replies", handler)
 
     def calls_to(self, method: str) -> list[ApiCall]:
         return [c for c in self.calls if c.method == method]
